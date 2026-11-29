@@ -114,7 +114,11 @@ fn main() -> io::Result<()> {
         }
         let (pi, bits, limit, powers) = thread::scope(|scope| {
             let powers = scope.spawn(|| {
+                let powers_start = Instant::now();
                 let powers = conversion.powers();
+                if env::var_os("PI_CALC_PROFILE").is_some() {
+                    eprintln!("profile: powers chain {:?}", powers_start.elapsed());
+                }
                 flint::end_thread();
                 powers
             });
@@ -163,6 +167,7 @@ fn main() -> io::Result<()> {
             digits, elapsed, limit
         );
     }
+    flint::print_mul_stats();
     Ok(())
 }
 
