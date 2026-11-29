@@ -212,7 +212,6 @@ pub fn pi_fixed(scale: usize, bits: usize, workers: usize) -> (Integer, usize, u
         eprintln!("profile: binary splitting {:?}", split_start.elapsed());
     }
 
-    let finalize_start = Instant::now();
     let mut q = series.q_odd;
     q <<= series.q_shift;
     let mut t = series.t;
@@ -226,6 +225,7 @@ pub fn pi_fixed(scale: usize, bits: usize, workers: usize) -> (Integer, usize, u
         q = flint::drop_low_limbs(&q, cut);
         t = flint::drop_low_limbs(&t, cut);
     }
+    let finalize_start = Instant::now();
     let mut pi = root * 426880u32;
     pi = flint::multiply(&pi, &q);
     if env::var_os("PI_CALC_PROFILE").is_some() {

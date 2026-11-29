@@ -151,7 +151,7 @@ fn profiling() -> bool {
 
 fn flint_mul(left: &Integer, right: &Integer, workers: usize) -> Integer {
     let profile = profiling();
-    let start = std::time::Instant::now();
+    let start = profile.then(std::time::Instant::now);
     use_workers(workers);
     let (left, right) = if bit_width_upper(left) >= bit_width_upper(right) {
         (left, right)
@@ -192,7 +192,7 @@ fn flint_mul(left: &Integer, right: &Integer, workers: usize) -> Integer {
     } else {
         zn as c_int
     };
-    if profile {
+    if let Some(start) = start {
         record_mul(workers, start.elapsed());
     }
     out
