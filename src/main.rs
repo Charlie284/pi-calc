@@ -2,6 +2,7 @@ mod chudnovsky;
 mod decimal;
 mod factors;
 mod flint;
+mod gpu;
 
 use rug::Integer;
 use std::env;
@@ -93,6 +94,15 @@ fn main() -> io::Result<()> {
     let workers = thread::available_parallelism().map_or(1, usize::from);
     flint::use_mimalloc();
     flint::set_workers(workers);
+    // GPU setup, mostly loading the driver, overlaps the start of the series;
+    // products issued before it finishes run on the CPU. Below several million
+    // digits the run is too short for the GPU to pay for its setup.
+    if digits >= 8_000_000 {
+        // The final division's product is the largest, with about twice the
+        // digits' bits.
+        let largest = (digits as f64 * std::f64::consts::LOG2_10 / 32.0) as usize;
+        gpu::start(largest);
+    }
     let mut guard = 16usize;
     let (whole, text, elapsed, limit) = loop {
         let Some((scale, conversion_digits)) = precision_inputs(digits, guard) else {
@@ -114,6 +124,9 @@ fn main() -> io::Result<()> {
         }
         let (pi, bits, limit, powers) = thread::scope(|scope| {
             let powers = scope.spawn(|| {
+                // Its large squarings would otherwise run on the CPU, which
+                // the start of the series keeps busy.
+                gpu::wait();
                 let powers_start = Instant::now();
                 let powers = conversion.powers();
                 if env::var_os("PI_CALC_PROFILE").is_some() {
@@ -147,7 +160,7 @@ fn main() -> io::Result<()> {
         let end = text.len() - guard;
         let suffix = &text.as_bytes()[end..];
 
-        // The fixed-point error is below two ulps. If the guard digits
+        // The fixed-point error is below three ulps. If the guard digits
         // place the result near either truncation boundary, try more bits.
         if suffix.iter().all(|&d| d == b'0') || suffix.iter().all(|&d| d == b'9') {
             guard += 16;
