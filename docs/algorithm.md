@@ -66,10 +66,11 @@ merge tree at the leaves.
 For parallelism the series is cut into about sixteen chunks per thread, with
 cut points chosen so chunks carry about the same number of bits rather than
 the same number of terms. The chunks are the leaves of a binary merge tree.
-A fixed set of threads takes chunks in order, and whichever thread finishes
+One thread per core takes chunks in order, and whichever thread finishes
 the second half of a tree node merges it. A thread slowed by an efficiency
 core or other load takes fewer chunks rather than holding up every merge above
-a fixed share of the work.
+a fixed share of the work. More threads than cores would add no balance and
+would starve the work that starts alongside the series, such as GPU setup.
 
 ## GPU multiplication
 
@@ -102,7 +103,10 @@ hundred milliseconds, while the GPU is otherwise idle. Large operands are
 copied in and out of GPU buffers on several cores.
 
 Smaller products, and every product when the GPU is unavailable or the size
-exceeds \(2^{26}\) coefficients, use FLINT on the CPU.
+exceeds \(2^{26}\) coefficients, use FLINT on the CPU. Metal and Foundation
+are loaded with `dlopen` when GPU setup starts rather than linked, since
+linking them adds about a millisecond to every launch, including the short
+runs that never use the GPU.
 
 ## Precision and output
 

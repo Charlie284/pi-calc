@@ -234,7 +234,10 @@ fn split_parallel(limit: usize, workers: usize, sieve: &Sieve) -> Pqt {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    let threads = 1usize << split_depth(workers);
+    // One thread per core: extra threads gain no balance over the chunks and
+    // starve the other work that starts alongside the series, such as GPU
+    // setup, which the square root then waits on.
+    let threads = workers.max(1);
     let mut chunks = (threads * CHUNKS_PER_THREAD).next_power_of_two();
     while chunks > 1 && limit / chunks < MIN_CHUNK_TERMS {
         chunks /= 2;
@@ -306,14 +309,6 @@ fn split_parallel(limit: usize, workers: usize, sieve: &Sieve) -> Pqt {
     });
     let series = root.into_inner().unwrap();
     series.expect("series tree was not merged to its root")
-}
-
-fn split_depth(workers: usize) -> u32 {
-    if workers <= 1 {
-        0
-    } else {
-        workers.next_power_of_two().trailing_zeros()
-    }
 }
 
 pub fn pi_fixed(scale: usize, bits: usize, workers: usize) -> (Integer, usize, usize) {
@@ -392,16 +387,4 @@ pub fn pi_fixed(scale: usize, bits: usize, workers: usize) -> (Integer, usize, u
         eprintln!("profile: final division {:?}", divide_start.elapsed());
     }
     (pi, bits, limit)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_depth;
-
-    #[test]
-    fn split_depth_supports_one_worker() {
-        assert_eq!(split_depth(1), 0);
-        assert_eq!(split_depth(2), 1);
-        assert_eq!(split_depth(3), 2);
-    }
 }
