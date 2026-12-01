@@ -6,7 +6,7 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-O2")
             .compile("pigpu");
-        println!("cargo:rustc-link-lib=framework=Metal");
-        println!("cargo:rustc-link-lib=framework=Foundation");
+        // Metal and Foundation load at runtime; see metal.m.
+        println!("cargo:rustc-link-lib=objc");
     }
 }

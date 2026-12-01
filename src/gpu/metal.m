@@ -1,8 +1,16 @@
 // Metal host side of the NTT multiplier. Rust owns the shader source and
 // calls pigpu_init once, then pigpu_mul from any thread.
+//
+// Metal and Foundation are loaded by pigpu_init rather than linked: linking
+// them costs about a millisecond at every launch, a large share of a short
+// run that never uses the GPU. So this file references their classes and
+// functions only through the runtime, never as link-time symbols or constant
+// strings; the headers supply types and selectors.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dlfcn.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -108,21 +116,33 @@ static void fill_tables(uint32_t *t, uint32_t p) {
     }
 }
 
-static id<MTLComputePipelineState> pipeline(id<MTLLibrary> lib, NSString *name) {
+static NSString *string(const char *text) {
+    return [[objc_getClass("NSString") alloc] initWithUTF8String:text];
+}
+
+static NSMutableArray *array(void) { return [objc_getClass("NSMutableArray") new]; }
+
+static id<MTLComputePipelineState> pipeline(id<MTLLibrary> lib, const char *name) {
     NSError *err = nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    id<MTLFunction> fn = [lib newFunctionWithName:string(name)];
     if (!fn) return nil;
     return [device newComputePipelineStateWithFunction:fn error:&err];
 }
 
 int pigpu_init(const char *source, size_t len) {
+    if (!dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY))
+        return -1;
+    void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+    id<MTLDevice> (*create_device)(void) =
+        metal ? (id<MTLDevice>(*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+    if (!create_device) return -1;
     @autoreleasepool {
-        device = MTLCreateSystemDefaultDevice();
+        device = create_device();
         if (!device) return -1;
-        NSString *src = [[NSString alloc] initWithBytes:source
-                                                 length:len
-                                               encoding:NSUTF8StringEncoding];
-        MTLCompileOptions *opts = [MTLCompileOptions new];
+        NSString *src = [[objc_getClass("NSString") alloc] initWithBytes:source
+                                                                  length:len
+                                                                encoding:NSUTF8StringEncoding];
+        MTLCompileOptions *opts = [objc_getClass("MTLCompileOptions") new];
         opts.mathMode = MTLMathModeSafe;
         NSError *err = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
@@ -132,16 +152,19 @@ int pigpu_init(const char *source, size_t len) {
             return -2;
         }
         for (int rb = 1; rb <= STRIDED_MAX; rb++) {
-            fwd_strided[rb] = pipeline(lib, [NSString stringWithFormat:@"fwd_strided_%d", rb]);
-            inv_strided[rb] = pipeline(lib, [NSString stringWithFormat:@"inv_strided_%d", rb]);
+            char name[32];
+            snprintf(name, sizeof name, "fwd_strided_%d", rb);
+            fwd_strided[rb] = pipeline(lib, name);
+            snprintf(name, sizeof name, "inv_strided_%d", rb);
+            inv_strided[rb] = pipeline(lib, name);
             if (!fwd_strided[rb] || !inv_strided[rb]) return -3;
         }
-        fwd_contig = pipeline(lib, @"fwd_contig");
-        mul_contig = pipeline(lib, @"mul_contig");
-        crt_carry = pipeline(lib, @"crt_carry");
-        carry_scan = pipeline(lib, @"carry_scan");
-        carry_groups = pipeline(lib, @"carry_groups");
-        carry_resolve = pipeline(lib, @"carry_resolve");
+        fwd_contig = pipeline(lib, "fwd_contig");
+        mul_contig = pipeline(lib, "mul_contig");
+        crt_carry = pipeline(lib, "crt_carry");
+        carry_scan = pipeline(lib, "carry_scan");
+        carry_groups = pipeline(lib, "carry_groups");
+        carry_resolve = pipeline(lib, "carry_resolve");
         if (!fwd_contig || !mul_contig || !crt_carry || !carry_scan || !carry_groups ||
             !carry_resolve)
             return -3;
@@ -149,11 +172,11 @@ int pigpu_init(const char *source, size_t len) {
                                      options:MTLResourceStorageModeShared];
         for (int i = 0; i < 3; i++)
             fill_tables((uint32_t *)tables.contents + i * TBL_STRIDE, PRIMES[i]);
-        NSMutableArray *qs = [NSMutableArray new];
+        NSMutableArray *qs = array();
         for (int i = 0; i < 16; i++) [qs addObject:[device newCommandQueue]];
         queues = qs;
-        pool = [NSMutableArray new];
-        reserved = [NSMutableArray new];
+        pool = array();
+        reserved = array();
         return 0;
     }
 }
@@ -227,7 +250,7 @@ void pigpu_reserve(uint64_t limbs) {
     // quarters below it, each with two transform buffers.
     static const int counts[] = {2, 4, 8};
     @autoreleasepool {
-        NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray new];
+        NSMutableArray<id<MTLBuffer>> *bufs = array();
         uint64_t total = 0;
         for (int level = 0; level < 3 && log_n - level >= 20; level++) {
             uint64_t bytes = size_class(3ull << (log_n - level + 2));
