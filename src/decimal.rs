@@ -1,4 +1,4 @@
-use crate::flint;
+use crate::{flint, gpu};
 use rug::Integer;
 use std::thread;
 
@@ -66,13 +66,38 @@ impl Conversion {
             .expect("digit count exceeds addressable precision")
     }
 
-    pub fn powers(self) -> Vec<Integer> {
-        let mut powers = vec![pow10(self.chunk)];
+    pub fn powers(self) -> Powers {
+        let mut values = vec![pow10(self.chunk)];
         for _ in 1..self.levels {
-            let last = &powers[powers.len() - 1];
-            powers.push(flint::multiply_with_workers(last, last, 1));
+            let last = &values[values.len() - 1];
+            values.push(flint::multiply_with_workers(last, last, 1));
         }
-        powers
+        // Power i multiplies every fraction at level i + 1, so its transform
+        // is computed once rather than in each product.
+        let prepared = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| flint::prepare(value, self.limbs(i as u32 + 1)))
+            .collect();
+        Powers { values, prepared }
+    }
+}
+
+/// The powers of ten that split each level of the conversion, with their GPU
+/// transforms where the products run there.
+pub struct Powers {
+    values: Vec<Integer>,
+    prepared: Vec<Option<gpu::Prepared>>,
+}
+
+impl Powers {
+    fn multiply(&self, fraction: &Integer, index: usize, workers: usize) -> Integer {
+        flint::multiply_prepared(
+            fraction,
+            &self.values[index],
+            self.prepared[index].as_ref(),
+            workers,
+        )
     }
 }
 
@@ -123,13 +148,13 @@ fn write_fraction(
     fraction: Integer,
     level: u32,
     conversion: Conversion,
-    powers: &[Integer],
+    powers: &Powers,
     out: &mut [u8],
     workers: usize,
 ) {
     let limbs = conversion.limbs(level);
     if level == 0 {
-        let shifted = flint::multiply_with_workers(&fraction, &powers[0], workers);
+        let shifted = powers.multiply(&fraction, 0, workers);
         let digits = flint::decimal_string(&flint::drop_low_limbs(&shifted, limbs));
         let padding = out.len() - digits.len();
         out[padding..].copy_from_slice(digits.as_bytes());
@@ -138,7 +163,7 @@ fn write_fraction(
 
     let dropped = limbs - conversion.limbs(level - 1);
     let upper = flint::drop_low_limbs(&fraction, dropped);
-    let shifted = flint::multiply_with_workers(&fraction, &powers[level as usize - 1], workers);
+    let shifted = powers.multiply(&fraction, level as usize - 1, workers);
     drop(fraction);
     let shifted_limbs = shifted.as_limbs();
     let lower = flint::nonnegative_from_limbs(
@@ -158,7 +183,7 @@ fn write_fraction(
     );
 }
 
-pub fn convert(pi: &Integer, conversion: Conversion, powers: &[Integer], workers: usize) -> String {
+pub fn convert(pi: &Integer, conversion: Conversion, powers: &Powers, workers: usize) -> String {
     let limbs = conversion.limbs(conversion.levels);
     let fraction = flint::nonnegative_from_limbs(&pi.as_limbs()[..limbs.min(pi.as_limbs().len())]);
     let mut digits = vec![b'0'; conversion.capacity()];

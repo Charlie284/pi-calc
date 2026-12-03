@@ -44,14 +44,17 @@ struct Params {
     uint rb;       // radix bits handled by this pass
     uint stride;   // L, the per-prime length
     uint in_words; // number of input words when reading raw input
-    uint flags;    // bit 0: read raw input; bit 1: square
+    uint flags;    // FLAG_* below
     uint nw;       // output words
     uint nblocks;  // carry blocks
     uint scale[3]; // 2^64 / L mod p
 };
 
-constant uint FLAG_INPUT = 1;
-constant uint FLAG_SQUARE = 2;
+constant uint FLAG_INPUT = 1;  // read raw input words
+constant uint FLAG_SQUARE = 2; // multiply the operand by itself
+constant uint FLAG_ADD = 4;    // add the pointwise product in buffer 5
+constant uint FLAG_SUB = 8;    // subtract from the pointwise product in buffer 5
+constant uint FLAG_SIGNED = 16; // coefficients may be negative
 constant uint CARRY_BLOCK = 16;
 constant uint COLS = 32;        // columns per strided tile
 constant uint CONTIG_BITS = 12; // points per contiguous block
@@ -587,13 +590,38 @@ inline void fwd_contig_body(device uint *data, device const uint *input,
     }
 }
 
+// Final forward pass of the second operand and pointwise product with the
+// finished first operand, left untransformed for mul_contig to combine.
+template <uint PI>
+inline void prod_contig_body(device uint *data, device const uint *input,
+                             device const uint *tables, constant Params &pp,
+                             device const uint *other, uint tgx, uint tid,
+                             threadgroup uint *sh) {
+    device const uint *t = tables + PI * TBL_STRIDE;
+    device uint *d = data + PI * pp.stride;
+    uint base = tgx << CONTIG_BITS;
+    uint x[16];
+    contig_dif<PI>(x, sh, d, input, (pp.flags & FLAG_INPUT) != 0, pp.in_words, base,
+                   (device const uint2 *)(t + FWD_SMALL), tid);
+    device const uint4 *o = (device const uint4 *)(other + PI * pp.stride + base + tid * 16);
+    device uint4 *out = (device uint4 *)(d + base + tid * 16);
+#pragma unroll
+    for (uint v = 0; v < 4; v++) {
+        uint4 y = o[v];
+        out[v] = uint4(mont<PI>(x[4 * v], y.x), mont<PI>(x[4 * v + 1], y.y),
+                       mont<PI>(x[4 * v + 2], y.z), mont<PI>(x[4 * v + 3], y.w));
+    }
+}
+
 // Final forward pass of the second operand, pointwise product with the
-// finished first operand, and the first inverse pass, fused per block.
+// finished first operand, and the first inverse pass, fused per block. With
+// FLAG_ADD or FLAG_SUB the pointwise product is combined with another one,
+// left in acc by prod_contig, so a sum of two products takes one inverse.
 template <uint PI>
 inline void mul_contig_body(device uint *data, device const uint *input,
                             device const uint *tables, constant Params &pp,
-                            device const uint *other, uint tgx, uint tid,
-                            threadgroup uint *sh) {
+                            device const uint *other, device const uint *acc, uint tgx,
+                            uint tid, threadgroup uint *sh) {
     device const uint *t = tables + PI * TBL_STRIDE;
     device uint *d = data + PI * pp.stride;
     uint base = tgx << CONTIG_BITS;
@@ -612,10 +640,30 @@ inline void mul_contig_body(device uint *data, device const uint *input,
 #pragma unroll
         for (uint v = 0; v < 4; v++) {
             uint4 y = o[v];
-            x[4 * v] = mont<PI>(mont<PI>(x[4 * v], y.x), scale);
-            x[4 * v + 1] = mont<PI>(mont<PI>(x[4 * v + 1], y.y), scale);
-            x[4 * v + 2] = mont<PI>(mont<PI>(x[4 * v + 2], y.z), scale);
-            x[4 * v + 3] = mont<PI>(mont<PI>(x[4 * v + 3], y.w), scale);
+            x[4 * v] = mont<PI>(x[4 * v], y.x);
+            x[4 * v + 1] = mont<PI>(x[4 * v + 1], y.y);
+            x[4 * v + 2] = mont<PI>(x[4 * v + 2], y.z);
+            x[4 * v + 3] = mont<PI>(x[4 * v + 3], y.w);
+        }
+        if ((pp.flags & (FLAG_ADD | FLAG_SUB)) != 0) {
+            device const uint4 *a =
+                (device const uint4 *)(acc + PI * pp.stride + base + tid * 16);
+            bool sub = (pp.flags & FLAG_SUB) != 0;
+#pragma unroll
+            for (uint v = 0; v < 4; v++) {
+                uint4 y = a[v];
+                x[4 * v] = sub ? sub_mod<PI>(y.x, x[4 * v]) : add_mod<PI>(y.x, x[4 * v]);
+                x[4 * v + 1] =
+                    sub ? sub_mod<PI>(y.y, x[4 * v + 1]) : add_mod<PI>(y.y, x[4 * v + 1]);
+                x[4 * v + 2] =
+                    sub ? sub_mod<PI>(y.z, x[4 * v + 2]) : add_mod<PI>(y.z, x[4 * v + 2]);
+                x[4 * v + 3] =
+                    sub ? sub_mod<PI>(y.w, x[4 * v + 3]) : add_mod<PI>(y.w, x[4 * v + 3]);
+            }
+        }
+#pragma unroll
+        for (uint q = 0; q < 16; q++) {
+            x[q] = mont<PI>(x[q], scale);
         }
     }
     device const uint2 *itw = (device const uint2 *)(t + INV_SMALL);
@@ -667,13 +715,29 @@ kernel void mul_contig(device uint *data [[buffer(0)]],
                        device const uint *tables [[buffer(2)]],
                        constant Params &pp [[buffer(3)]],
                        device const uint *other [[buffer(4)]],
+                       device const uint *acc [[buffer(5)]],
                        uint3 tg [[threadgroup_position_in_grid]],
                        uint3 tpos [[thread_position_in_threadgroup]]) {
     threadgroup uint sh[CONTIG + CONTIG / 16];
     switch (tg.y) {
-    case 0: mul_contig_body<0>(data, input, tables, pp, other, tg.x, tpos.x, sh); break;
-    case 1: mul_contig_body<1>(data, input, tables, pp, other, tg.x, tpos.x, sh); break;
-    default: mul_contig_body<2>(data, input, tables, pp, other, tg.x, tpos.x, sh); break;
+    case 0: mul_contig_body<0>(data, input, tables, pp, other, acc, tg.x, tpos.x, sh); break;
+    case 1: mul_contig_body<1>(data, input, tables, pp, other, acc, tg.x, tpos.x, sh); break;
+    default: mul_contig_body<2>(data, input, tables, pp, other, acc, tg.x, tpos.x, sh); break;
+    }
+}
+
+kernel void prod_contig(device uint *data [[buffer(0)]],
+                        device const uint *input [[buffer(1)]],
+                        device const uint *tables [[buffer(2)]],
+                        constant Params &pp [[buffer(3)]],
+                        device const uint *other [[buffer(4)]],
+                        uint3 tg [[threadgroup_position_in_grid]],
+                        uint3 tpos [[thread_position_in_threadgroup]]) {
+    threadgroup uint sh[CONTIG + CONTIG / 16];
+    switch (tg.y) {
+    case 0: prod_contig_body<0>(data, input, tables, pp, other, tg.x, tpos.x, sh); break;
+    case 1: prod_contig_body<1>(data, input, tables, pp, other, tg.x, tpos.x, sh); break;
+    default: prod_contig_body<2>(data, input, tables, pp, other, tg.x, tpos.x, sh); break;
     }
 }
 
@@ -709,10 +773,34 @@ inline U96 crt(device const uint *d, uint i, uint stride) {
     return x;
 }
 
+// With FLAG_SIGNED a residue above M / 2, where M = p0 p1 p2, stands for the
+// negative coefficient x - M; returns it as x - M + 2^96 and sets negative.
+inline U96 crt_signed(device const uint *d, uint i, uint stride, bool is_signed,
+                      thread bool &negative) {
+    U96 x = crt(d, i, stride);
+    // M / 2 and 2^96 - M, low word first.
+    const uint h0 = 0x80000000u, h1 = 0x25c80000u, h2 = 0x02c4c000u;
+    const uint c0 = 0xffffffffu, c1 = 0xb46ffffeu, c2 = 0xfa767fffu;
+    negative = is_signed &&
+               (x.w2 > h2 || (x.w2 == h2 && (x.w1 > h1 || (x.w1 == h1 && x.w0 > h0))));
+    if (negative) {
+        ulong s0 = (ulong)x.w0 + c0;
+        ulong s1 = (s0 >> 32) + x.w1 + c1;
+        x.w0 = (uint)s0;
+        x.w1 = (uint)s1;
+        x.w2 = (uint)((s1 >> 32) + x.w2 + c2);
+    }
+    return x;
+}
+
+// Carries between blocks lie in -1..3 and are stored offset by one, so a
+// block's response to its carry-in is a map of five 3-bit entries.
+constant int CARRY_STATES = 5;
+
 // Recombines each coefficient and adds the overlapping 96-bit values into
-// 32-bit words, one block per thread with carry-in zero. Each block's
-// response to a carry-in c in 0..3 is recorded as a map c -> carry-out,
-// packed as four 2-bit entries; the carry-outs never exceed 3.
+// 32-bit words, one block per thread with carry-in zero, and records the
+// block's carry-out for each carry-in. A negative coefficient j is taken as
+// its 96-bit two's complement plus -1 in word j + 3.
 kernel void crt_carry(device const uint *data [[buffer(0)]],
                       device uint *out [[buffer(1)]],
                       device uint *carry [[buffer(2)]],
@@ -722,46 +810,63 @@ kernel void crt_carry(device const uint *data [[buffer(0)]],
         return;
     }
     uint L = pp.stride;
+    bool is_signed = (pp.flags & FLAG_SIGNED) != 0;
     uint start = gid * CARRY_BLOCK;
     uint end = min(start + CARRY_BLOCK, pp.nw);
     U96 zero = {0, 0, 0};
-    U96 c1 = (start >= 1 && start - 1 < L) ? crt(data, start - 1, L) : zero;
-    U96 c2 = (start >= 2 && start - 2 < L) ? crt(data, start - 2, L) : zero;
-    ulong acc = 0;
+    bool n1 = false, n2 = false, n3 = false;
+    U96 c1 = (start >= 1 && start - 1 < L) ? crt_signed(data, start - 1, L, is_signed, n1) : zero;
+    U96 c2 = (start >= 2 && start - 2 < L) ? crt_signed(data, start - 2, L, is_signed, n2) : zero;
+    if (is_signed && start >= 3 && start - 3 < L) {
+        crt_signed(data, start - 3, L, true, n3);
+    }
+    long acc = 0;
     bool ones = true;
+    bool zeros = true;
     uint first = 0;
     for (uint j = start; j < end; j++) {
-        U96 c0 = j < L ? crt(data, j, L) : zero;
-        acc += (ulong)c0.w0 + c1.w1 + c2.w2;
+        bool n0 = false;
+        U96 c0 = j < L ? crt_signed(data, j, L, is_signed, n0) : zero;
+        acc += (long)c0.w0 + (long)c1.w1 + (long)c2.w2 - (n3 ? 1 : 0);
         uint w = (uint)acc;
         out[j] = w;
         if (j == start) {
             first = w;
         } else {
             ones = ones && (w == 0xffffffffu);
+            zeros = zeros && (w == 0u);
         }
         acc >>= 32;
         c2 = c1;
         c1 = c0;
+        n3 = n2;
+        n2 = n1;
+        n1 = n0;
     }
-    // A carry-in c ripples out of the block only if the upper words are all
-    // ones and the first word overflows, i.e. c >= 2^32 - first.
-    uint thresh = (ones && first >= 0xfffffffdu) ? (0u - first) : 4u;
-    uint cout = (uint)acc;
+    // A carry-in c > 0 ripples out of the block only if the words after the
+    // first are all ones and the first overflows; a carry-in of -1 only if
+    // they are all zero and so is the first.
+    int cout = (int)acc;
     uint map = 0;
-    for (uint c = 0; c < 4; c++) {
-        map |= (cout + (c >= thresh ? 1u : 0u)) << (2 * c);
+    for (int c = -1; c <= 3; c++) {
+        int r = cout;
+        if (c > 0 && ones && first >= 0u - (uint)c) {
+            r += 1;
+        } else if (c < 0 && zeros && first == 0u) {
+            r -= 1;
+        }
+        map |= (uint)(r + 1) << (3 * (c + 1));
     }
     carry[gid] = map;
 }
 
-constant uint IDENTITY_MAP = 0xe4u; // c -> c
+constant uint IDENTITY_MAP = 0u | (1u << 3) | (2u << 6) | (3u << 9) | (4u << 12);
 
 // g after f.
 inline uint compose(uint g, uint f) {
     uint r = 0;
-    for (uint c = 0; c < 4; c++) {
-        r |= ((g >> (2 * ((f >> (2 * c)) & 3u))) & 3u) << (2 * c);
+    for (int c = 0; c < CARRY_STATES; c++) {
+        r |= ((g >> (3 * ((f >> (3 * c)) & 7u))) & 7u) << (3 * c);
     }
     return r;
 }
@@ -796,8 +901,9 @@ kernel void carry_scan(device uint *carry [[buffer(2)]],
     }
 }
 
-// Turns group totals into the carry entering each group, in place. Few
-// enough groups that one thread suffices.
+// Turns group totals into the carry state entering each group, in place,
+// and stores the carry out of the top word after them. Few enough groups
+// that one thread suffices.
 kernel void carry_groups(constant Params &pp [[buffer(3)]],
                          device uint *totals [[buffer(4)]],
                          uint gid [[thread_position_in_grid]]) {
@@ -805,12 +911,13 @@ kernel void carry_groups(constant Params &pp [[buffer(3)]],
         return;
     }
     uint groups = (pp.nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
-    uint cin = 0;
+    uint cin = 1; // carry 0
     for (uint g = 0; g < groups; g++) {
         uint total = totals[g];
         totals[g] = cin;
-        cin = (total >> (2 * cin)) & 3u;
+        cin = (total >> (3 * cin)) & 7u;
     }
+    totals[groups] = cin;
 }
 
 kernel void carry_resolve(device uint *out [[buffer(1)]],
@@ -821,15 +928,16 @@ kernel void carry_resolve(device uint *out [[buffer(1)]],
     if (gid == 0 || gid >= pp.nblocks) {
         return;
     }
-    uint cin = totals[gid / SCAN_GROUP];
+    uint state = totals[gid / SCAN_GROUP];
     if (gid % SCAN_GROUP != 0) {
-        cin = (carry[gid - 1] >> (2 * cin)) & 3u;
+        state = (carry[gid - 1] >> (3 * state)) & 7u;
     }
+    long cin = (long)state - 1;
     uint start = gid * CARRY_BLOCK;
     uint end = min(start + CARRY_BLOCK, pp.nw);
     for (uint j = start; j < end && cin != 0; j++) {
-        ulong s = (ulong)out[j] + cin;
+        long s = (long)out[j] + cin;
         out[j] = (uint)s;
-        cin = (uint)(s >> 32);
+        cin = s >> 32;
     }
 }
