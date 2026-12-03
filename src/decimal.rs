@@ -9,18 +9,29 @@ pub struct Conversion {
     chunk: usize,
     levels: u32,
     chunk_limbs: usize,
+    // Levels at the top of the tree that split onto new threads; below them
+    // each thread converts its subtree serially.
+    spawn_levels: u32,
 }
+
+// Leaves are split until they hold at most this many digits. Each level is
+// one round of products that mostly run on the GPU, while FLINT's string
+// conversion of a leaf runs on one CPU thread.
+const LEAF_DIGITS: usize = 12_288;
 
 impl Conversion {
     pub fn new(digits: usize, workers: usize) -> Self {
-        let mut levels = if workers <= 1 {
+        let spawn_levels = if workers <= 1 {
             0
         } else {
-            workers.next_power_of_two().trailing_zeros() + 1
+            workers.next_power_of_two().trailing_zeros()
         };
+        let mut levels = spawn_levels + 1;
+        while digits.div_ceil(1 << levels) > LEAF_DIGITS {
+            levels += 1;
+        }
         // Spawning a wide tree for tiny chunks costs more than formatting
-        // them serially. Large conversions keep one oversubscribed level for
-        // load balancing.
+        // them serially.
         while levels > 0 && digits.div_ceil(1 << levels) < 1_000 {
             levels -= 1;
         }
@@ -30,6 +41,7 @@ impl Conversion {
             chunk,
             levels,
             chunk_limbs,
+            spawn_levels,
         }
     }
 
@@ -140,7 +152,7 @@ fn write_fraction(
     let (out_upper, out_lower) = out.split_at_mut(out.len() / 2);
     let workers = (workers / 2).max(1);
     join(
-        true,
+        conversion.levels - level < conversion.spawn_levels,
         || write_fraction(upper, level - 1, conversion, powers, out_upper, workers),
         || write_fraction(lower, level - 1, conversion, powers, out_lower, workers),
     );

@@ -16,3 +16,6 @@ gmp-mpfr-sys = "1.7.1"
 libmimalloc-sys = "0.1"
 mimalloc = "0.1"
 rug = { version = "1.24", features = ["integer"] }
+
+[build-dependencies]
+cc = "1"
