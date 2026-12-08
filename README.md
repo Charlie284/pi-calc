@@ -26,26 +26,30 @@ pi-calc -q 10000  # 10000 digits, quiet mode
 
 Uses the [Chudnovsky algorithm](https://en.wikipedia.org/wiki/Chudnovsky_algorithm), the same method used for world-record pi computations. Each iteration yields ~14.18 digits.
 
-The series is summed by binary splitting over GMP integers. Large multiplication, Newton
-division, square roots, and radix conversion use FLINT's vectorized and multithreaded arithmetic,
-with GMP and FLINT allocations routed through mimalloc. Decimal digits are extracted as a
-parallel binary tree using precomputed powers of ten. See [docs/algorithm.md](docs/algorithm.md).
+The series is summed by binary splitting over GMP integers. On macOS, large products run
+on the GPU through Metal as three-prime number-theoretic transforms, alongside FLINT's
+vectorized CPU arithmetic for smaller ones; the square root and the final division are
+Newton iterations built on those products. Elsewhere, or with `PI_CALC_NO_GPU=1`,
+everything runs on FLINT. GMP and FLINT allocations go through mimalloc. Decimal digits
+are extracted as a binary tree using precomputed powers of ten. See [docs/algorithm.md](docs/algorithm.md).
 
 ## Performance
 
-Release-build wall time on an Apple M4 Max with Rust 1.96.1, with stdout redirected away
-from the terminal. Current 1 million and 10 million rows are medians of five runs. The
-100 million row is one validated run.
+Release-build wall time on an Apple M4 Max (14-core CPU, 32-core GPU) with Rust 1.96.1,
+with stdout redirected away from the terminal. Medians of interleaved runs (nine at 1 and
+10 million, fifteen at 100 million, two at 200 million). The two builds produce
+byte-identical digits.
 
-| Decimal digits | Previous binary splitting (`9a68a2c`) | Current | Speedup |
+| Decimal digits | CPU only (FLINT, `8a11424`) | CPU + GPU | Speedup |
 | ---: | ---: | ---: | ---: |
-| 1,000,000 | 0.139 s | 0.023 s | 6.0× |
-| 10,000,000 | 2.43 s | 0.217 s | 11.2× |
-| 100,000,000 | 35.28 s | 2.92 s | 12.1× |
+| 1,000,000 | 0.024 s | 0.024 s | 1.0× |
+| 10,000,000 | 0.224 s | 0.193 s | 1.2× |
+| 100,000,000 | 2.92 s | 1.56 s | 1.9× |
+| 200,000,000 | 6.37 s | 3.27 s | 1.9× |
 
-The immediately preceding FLINT integration computed 100 million digits in 7.49 s on the
-same machine, so the current pipeline is 2.6× faster than that baseline. Peak resident memory
-at 100 million digits is 2.57 GB, down from 3.20 GB in the original binary-splitting build.
+Below eight million digits the GPU is not used: the run finishes before the GPU's setup
+pays off. At 100 million digits peak resident memory is 2.43 GB (1.97 GB CPU only); the peak
+memory footprint, which also counts GPU buffers, is 5.9 GB.
 
 To measure the release build on your machine without including terminal output time:
 
@@ -56,7 +60,9 @@ cargo build --release
 
 ## Build
 
-Requires Rust 1.85+, autotools, and GMP/MPFR dev libraries.
+Requires Rust 1.85+, autotools, and GMP/MPFR dev libraries. On macOS the Xcode command
+line tools provide the Metal framework; the GPU kernels compile at startup, so no separate
+Metal toolchain is needed.
 
 ```bash
 # Debian/Ubuntu
