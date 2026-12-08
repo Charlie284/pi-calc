@@ -238,6 +238,128 @@ fn flint_mul(left: &Integer, right: &Integer, workers: usize) -> Integer {
     out
 }
 
+// An integer with room for `len` limbs, and those limbs to write into.
+fn with_limbs(len: usize) -> (Integer, *mut u64) {
+    let mut out = Integer::with_capacity(len.max(1) * 64);
+    let limbs = unsafe { (*out.as_raw_mut().cast::<MpzRaw>()).limbs };
+    (out, limbs)
+}
+
+// Sets the size of an integer whose first `len` limbs were written directly.
+fn set_written(out: &mut Integer, len: usize, negative: bool) {
+    let raw = unsafe { &mut *out.as_raw_mut().cast::<MpzRaw>() };
+    let mut used = len;
+    while used > 0 && unsafe { *raw.limbs.add(used - 1) } == 0 {
+        used -= 1;
+    }
+    raw.size = if negative {
+        -(used as c_int)
+    } else {
+        used as c_int
+    };
+}
+
+/// The products of one binary-splitting merge in a single GPU pass, which
+/// shares transforms between them: t = (t1 << shift) q2 + p1 t2, p = p1 p2
+/// when p2 is given, and q = q1 q2. Returns None when the GPU does not take
+/// them; the caller then multiplies them one by one.
+pub fn merge_on_gpu(
+    t1: &Integer,
+    shift: usize,
+    q2: &Integer,
+    p1: &Integer,
+    t2: &Integer,
+    p2: Option<&Integer>,
+    q1: &Integer,
+) -> Option<(Integer, Integer, Integer)> {
+    let [t1v, q2v, p1v, t2v, q1v] = [t1, q2, p1, t2, q1].map(Integer::as_limbs);
+    let p2v = p2.map_or(&[][..], Integer::as_limbs);
+    if q1v.len() + q2v.len() < GPU_MIN_LIMBS
+        || !crate::gpu::ready()
+        || CPU_ONLY.with(|cpu| cpu.get())
+        || [t1, q2, p1, t2, q1].iter().any(|x| x.is_zero())
+        || p2.is_some_and(|p2| p2.is_zero())
+    {
+        return None;
+    }
+    let start = profiling().then(std::time::Instant::now);
+    let x_negative = t1.is_negative() != q2.is_negative();
+    let y_negative = p1.is_negative() != t2.is_negative();
+    let t_len = (t1v.len() + shift.div_ceil(64) + q2v.len()).max(p1v.len() + t2v.len()) + 1;
+    let p_len = if p2.is_some() {
+        p1v.len() + p2v.len()
+    } else {
+        0
+    };
+    let q_len = q1v.len() + q2v.len();
+    let (mut t, t_limbs) = with_limbs(t_len);
+    let (mut p, p_limbs) = with_limbs(p_len);
+    let (mut q, q_limbs) = with_limbs(q_len);
+    let done = unsafe {
+        crate::gpu::merge(
+            &crate::gpu::Merge {
+                t1: t1v,
+                shift: shift as u64,
+                q2: q2v,
+                p1: p1v,
+                t2: t2v,
+                p2: p2v,
+                q1: q1v,
+                subtract: x_negative != y_negative,
+            },
+            std::slice::from_raw_parts_mut(t_limbs, t_len),
+            std::slice::from_raw_parts_mut(p_limbs, p_len),
+            std::slice::from_raw_parts_mut(q_limbs, q_len),
+        )
+    };
+    if !done {
+        return None;
+    }
+    set_written(&mut t, t_len, x_negative);
+    if let Some(p2) = p2 {
+        set_written(&mut p, p_len, p1.is_negative() != p2.is_negative());
+    }
+    set_written(&mut q, q_len, q1.is_negative() != q2.is_negative());
+    if let Some(start) = start {
+        record_gpu(start.elapsed());
+    }
+    Some((t, p, q))
+}
+
+/// Transforms `value` on the GPU for repeated products with operands of up
+/// to `other_limbs` limbs, when those products are large enough to run there.
+pub fn prepare(value: &Integer, other_limbs: usize) -> Option<crate::gpu::Prepared> {
+    let limbs = value.as_limbs();
+    if limbs.len() + other_limbs < GPU_MIN_LIMBS {
+        return None;
+    }
+    crate::gpu::prepare(limbs, other_limbs)
+}
+
+/// left times right, using right's GPU transform when one was prepared.
+pub fn multiply_prepared(
+    left: &Integer,
+    right: &Integer,
+    prepared: Option<&crate::gpu::Prepared>,
+    workers: usize,
+) -> Integer {
+    if let Some(prepared) = prepared.filter(|_| !left.is_zero() && !CPU_ONLY.with(|c| c.get())) {
+        let start = profiling().then(std::time::Instant::now);
+        let a = left.as_limbs();
+        let len = a.len() + right.as_limbs().len();
+        let (mut out, limbs) = with_limbs(len);
+        let out_limbs = unsafe { std::slice::from_raw_parts_mut(limbs, len) };
+        if crate::gpu::multiply_prepared(out_limbs, a, prepared) {
+            set_written(&mut out, len, left.is_negative() != right.is_negative());
+            if let Some(start) = start {
+                record_gpu(start.elapsed());
+            }
+            return out;
+        }
+    }
+    multiply_with_workers(left, right, workers)
+}
+
 // Products with at least this many limbs in total go to the GPU. Below it a
 // GPU product costs about as much as a FLINT product on one core, and the
 // cores are the busier resource while the series leaves are computed.
@@ -542,6 +664,69 @@ mod tests {
             let exact = Integer::from(&n / &d);
             let error = Integer::from(&q - &exact).abs();
             assert!(error <= 1, "{n_limbs}/{d_limbs} limbs off by {error}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_merge_matches_separate_products() {
+        use_mimalloc_once();
+        if !crate::gpu::init() {
+            return;
+        }
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut random = |limbs: usize| {
+            let digits: Vec<u64> = (0..limbs)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                })
+                .collect();
+            Integer::from_digits(&digits, rug::integer::Order::Lsf)
+        };
+        // Limb counts of t1, q2, p1, t2, p2, q1 and the shift, covering
+        // shared and separate transforms for p and q, a dropped p, and
+        // sums and differences.
+        let cases = [
+            ([4000usize, 4000, 2000, 4000, 2000, 4000], 0usize, true),
+            ([4000, 4000, 2000, 4000, 2000, 4000], 37, false),
+            (
+                [30_000, 30_000, 30_000, 30_000, 30_000, 30_000],
+                64 * 5 + 13,
+                true,
+            ),
+            (
+                [70_000, 60_000, 30_000, 50_000, 30_000, 70_000],
+                64 * 900,
+                true,
+            ),
+            ([5000, 9000, 1000, 2000, 1000, 9000], 3, true),
+        ];
+        for (i, (limbs, shift, need_p)) in cases.into_iter().enumerate() {
+            let [t1, q2, p1, t2, p2, q1] = limbs.map(&mut random);
+            for (t1_sign, t2_sign) in [(1, 1), (-1, -1), (1, -1), (-1, 1)] {
+                let t1 = Integer::from(&t1 * t1_sign);
+                // A smaller t2 keeps differences positive, as in the series.
+                let t2 = Integer::from(&t2 * t2_sign) >> 64;
+                let merged =
+                    super::merge_on_gpu(&t1, shift, &q2, &p1, &t2, need_p.then_some(&p2), &q1)
+                        .unwrap_or_else(|| panic!("case {i}: GPU declined"));
+                let t = (Integer::from(&t1 << shift as u32) * &q2) + Integer::from(&p1 * &t2);
+                assert!(merged.0 == t, "case {i} signs {t1_sign} {t2_sign}: t");
+                let p = if need_p {
+                    Integer::from(&p1 * &p2)
+                } else {
+                    Integer::new()
+                };
+                assert!(merged.1 == p, "case {i}: p");
+                assert!(merged.2 == Integer::from(&q1 * &q2), "case {i}: q");
+            }
+            // A negative difference is declined rather than returned wrong.
+            let big = Integer::from(&t1 * &q2) << (shift as u32 + 64);
+            let negative = super::merge_on_gpu(&t1, shift, &q2, &p1, &-big, None, &q1);
+            assert!(negative.is_none(), "case {i}: negative difference");
         }
     }
 

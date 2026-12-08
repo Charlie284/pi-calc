@@ -201,6 +201,23 @@ fn balanced_mid(lo: usize, hi: usize) -> usize {
 }
 
 fn combine(left: Pqt, right: Pqt, need_p: bool, workers: usize) -> Pqt {
+    let q_shift = left.q_shift + right.q_shift;
+    if let Some((t, p, q_odd)) = flint::merge_on_gpu(
+        &left.t,
+        right.q_shift,
+        &right.q_odd,
+        &left.p,
+        &right.t,
+        need_p.then_some(&right.p),
+        &left.q_odd,
+    ) {
+        return Pqt {
+            p,
+            q_odd,
+            q_shift,
+            t,
+        };
+    }
     let mut t = flint::multiply_with_workers(&left.t, &right.q_odd, workers);
     t <<= right.q_shift;
     t += flint::multiply_with_workers(&left.p, &right.t, workers);
@@ -213,7 +230,7 @@ fn combine(left: Pqt, right: Pqt, need_p: bool, workers: usize) -> Pqt {
     Pqt {
         p,
         q_odd,
-        q_shift: left.q_shift + right.q_shift,
+        q_shift,
         t,
     }
 }
