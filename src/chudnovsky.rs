@@ -176,7 +176,7 @@ fn split_depth(workers: usize) -> u32 {
     if workers <= 1 {
         0
     } else {
-        workers.next_power_of_two().trailing_zeros() + 1
+        workers.next_power_of_two().trailing_zeros()
     }
 }
 
@@ -212,7 +212,6 @@ pub fn pi_fixed(scale: usize, bits: usize, workers: usize) -> (Integer, usize, u
         eprintln!("profile: binary splitting {:?}", split_start.elapsed());
     }
 
-    let finalize_start = Instant::now();
     let mut q = series.q_odd;
     q <<= series.q_shift;
     let mut t = series.t;
@@ -226,14 +225,16 @@ pub fn pi_fixed(scale: usize, bits: usize, workers: usize) -> (Integer, usize, u
         q = flint::drop_low_limbs(&q, cut);
         t = flint::drop_low_limbs(&t, cut);
     }
+    let finalize_start = Instant::now();
     let mut pi = root * 426880u32;
     pi = flint::multiply(&pi, &q);
+    if env::var_os("PI_CALC_PROFILE").is_some() {
+        eprintln!("profile: final multiply {:?}", finalize_start.elapsed());
+    }
+    let divide_start = Instant::now();
     pi = flint::divide(&pi, &t);
     if env::var_os("PI_CALC_PROFILE").is_some() {
-        eprintln!(
-            "profile: final multiplication and division {:?}",
-            finalize_start.elapsed()
-        );
+        eprintln!("profile: final division {:?}", divide_start.elapsed());
     }
     (pi, bits, limit)
 }
@@ -245,7 +246,7 @@ mod tests {
     #[test]
     fn split_depth_supports_one_worker() {
         assert_eq!(split_depth(1), 0);
-        assert_eq!(split_depth(2), 2);
-        assert_eq!(split_depth(3), 3);
+        assert_eq!(split_depth(2), 1);
+        assert_eq!(split_depth(3), 2);
     }
 }

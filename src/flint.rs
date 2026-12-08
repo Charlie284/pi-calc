@@ -144,7 +144,14 @@ fn bit_width_upper(value: &Integer) -> usize {
     value.as_limbs().len() * 64
 }
 
+fn profiling() -> bool {
+    static PROFILING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROFILING.get_or_init(|| std::env::var_os("PI_CALC_PROFILE").is_some())
+}
+
 fn flint_mul(left: &Integer, right: &Integer, workers: usize) -> Integer {
+    let profile = profiling();
+    let start = profile.then(std::time::Instant::now);
     use_workers(workers);
     let (left, right) = if bit_width_upper(left) >= bit_width_upper(right) {
         (left, right)
@@ -185,7 +192,49 @@ fn flint_mul(left: &Integer, right: &Integer, workers: usize) -> Integer {
     } else {
         zn as c_int
     };
+    if let Some(start) = start {
+        record_mul(workers, start.elapsed());
+    }
     out
+}
+
+struct MulStats {
+    calls: std::sync::atomic::AtomicU64,
+    single_worker_calls: std::sync::atomic::AtomicU64,
+    time_ns: std::sync::atomic::AtomicU64,
+    single_worker_time_ns: std::sync::atomic::AtomicU64,
+}
+
+static MUL_STATS: MulStats = MulStats {
+    calls: std::sync::atomic::AtomicU64::new(0),
+    single_worker_calls: std::sync::atomic::AtomicU64::new(0),
+    time_ns: std::sync::atomic::AtomicU64::new(0),
+    single_worker_time_ns: std::sync::atomic::AtomicU64::new(0),
+};
+
+fn record_mul(workers: usize, elapsed: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = elapsed.as_nanos() as u64;
+    MUL_STATS.calls.fetch_add(1, Relaxed);
+    MUL_STATS.time_ns.fetch_add(ns, Relaxed);
+    if workers <= 1 {
+        MUL_STATS.single_worker_calls.fetch_add(1, Relaxed);
+        MUL_STATS.single_worker_time_ns.fetch_add(ns, Relaxed);
+    }
+}
+
+pub fn print_mul_stats() {
+    if !profiling() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let calls = MUL_STATS.calls.load(Relaxed);
+    let one_calls = MUL_STATS.single_worker_calls.load(Relaxed);
+    eprintln!(
+        "profile: flint mul calls={calls} total={:.3}s (single-worker {one_calls}/{:.3}s)",
+        MUL_STATS.time_ns.load(Relaxed) as f64 / 1e9,
+        MUL_STATS.single_worker_time_ns.load(Relaxed) as f64 / 1e9,
+    );
 }
 
 pub fn multiply_with_workers(left: &Integer, right: &Integer, workers: usize) -> Integer {
