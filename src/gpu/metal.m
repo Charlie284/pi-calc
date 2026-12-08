@@ -34,12 +34,12 @@ typedef struct {
     uint32_t scale[3];
 } Params;
 
-enum { FLAG_INPUT = 1, FLAG_SQUARE = 2 };
+enum { FLAG_INPUT = 1, FLAG_SQUARE = 2, FLAG_ADD = 4, FLAG_SUB = 8, FLAG_SIGNED = 16 };
 
 static id<MTLDevice> device;
 static id<MTLComputePipelineState> fwd_strided[STRIDED_MAX + 1], inv_strided[STRIDED_MAX + 1];
-static id<MTLComputePipelineState> fwd_contig, mul_contig, crt_carry, carry_scan, carry_groups,
-    carry_resolve;
+static id<MTLComputePipelineState> fwd_contig, mul_contig, prod_contig, crt_carry, carry_scan,
+    carry_groups, carry_resolve;
 static id<MTLBuffer> tables;
 static NSArray<id<MTLCommandQueue>> *queues;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -161,12 +161,13 @@ int pigpu_init(const char *source, size_t len) {
         }
         fwd_contig = pipeline(lib, "fwd_contig");
         mul_contig = pipeline(lib, "mul_contig");
+        prod_contig = pipeline(lib, "prod_contig");
         crt_carry = pipeline(lib, "crt_carry");
         carry_scan = pipeline(lib, "carry_scan");
         carry_groups = pipeline(lib, "carry_groups");
         carry_resolve = pipeline(lib, "carry_resolve");
-        if (!fwd_contig || !mul_contig || !crt_carry || !carry_scan || !carry_groups ||
-            !carry_resolve)
+        if (!fwd_contig || !mul_contig || !prod_contig || !crt_carry || !carry_scan ||
+            !carry_groups || !carry_resolve)
             return -3;
         tables = [device newBufferWithLength:3 * TBL_STRIDE * 4
                                      options:MTLResourceStorageModeShared];
@@ -246,9 +247,10 @@ void pigpu_reserve(uint64_t limbs) {
     uint32_t log_n = CONTIG_BITS;
     while ((1ull << log_n) < 2 * limbs - 1) log_n++;
     if (log_n > ROOT_BITS) log_n = ROOT_BITS;
-    // One product runs at a time at the top, then up to two halves and four
-    // quarters below it, each with two transform buffers.
-    static const int counts[] = {2, 4, 8};
+    // The top merge of the series holds three transform buffers at once; the
+    // products below it run with two each, up to two halves and four
+    // quarters at a time.
+    static const int counts[] = {3, 4, 8};
     @autoreleasepool {
         NSMutableArray<id<MTLBuffer>> *bufs = array();
         uint64_t total = 0;
@@ -276,11 +278,11 @@ void pigpu_reserve(uint64_t limbs) {
     }
 }
 
-// Buffers bound at indices 0..4 for every dispatch; nil entries stay unbound.
+// Buffers bound at indices 0..5 for every dispatch; nil entries stay unbound.
 static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps,
-                     Params *pp, __unsafe_unretained id<MTLBuffer> bufs[5], uint32_t groups,
+                     Params *pp, __unsafe_unretained id<MTLBuffer> bufs[6], uint32_t groups,
                      uint32_t prime_count, uint32_t threads) {
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 6; i++)
         if (bufs[i]) [enc setBuffer:bufs[i] offset:0 atIndex:i];
     [enc setComputePipelineState:ps];
     [enc setBytes:pp length:sizeof(Params) atIndex:3];
@@ -314,9 +316,12 @@ static uint32_t strided_threads(uint32_t rb) { return rb > 4 ? 2u << rb : 32u; }
 
 static uint32_t strided_groups(uint32_t stride, uint32_t rb) { return stride >> (rb + 5); }
 
+// Transforms `words` raw input words into work. The last pass runs `last`:
+// fwd_contig alone, or fused with a pointwise product with other (and acc).
 static void forward(id<MTLComputeCommandEncoder> c, id<MTLBuffer> work, id<MTLBuffer> input,
-                    uint32_t words, const Plan *plan, Params base, int fused, id<MTLBuffer> other) {
-    __unsafe_unretained id<MTLBuffer> bufs[5] = {work, input, tables, nil, other};
+                    uint32_t words, const Plan *plan, Params base,
+                    id<MTLComputePipelineState> last, id<MTLBuffer> other, id<MTLBuffer> acc) {
+    __unsafe_unretained id<MTLBuffer> bufs[6] = {work, input, tables, nil, other, acc};
     // The first pass reads the raw input words.
     int first = 1;
     for (int i = 0; i < plan->count; i++) {
@@ -334,7 +339,57 @@ static void forward(id<MTLComputeCommandEncoder> c, id<MTLBuffer> work, id<MTLBu
     pp.rb = CONTIG_BITS;
     pp.in_words = words;
     pp.flags |= first ? FLAG_INPUT : 0;
-    dispatch(c, fused ? mul_contig : fwd_contig, &pp, bufs, base.stride >> CONTIG_BITS, 3, 256);
+    dispatch(c, last, &pp, bufs, base.stride >> CONTIG_BITS, 3, 256);
+}
+
+// The inverse passes after mul_contig, then recombination and carries into
+// outw. totals needs one more entry than there are scan groups: the last
+// receives the carry state out of the top word.
+static void inverse(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> work, const Plan *plan,
+                    Params base, id<MTLBuffer> outw, id<MTLBuffer> carry, id<MTLBuffer> totals) {
+    __unsafe_unretained id<MTLBuffer> ibufs[6] = {work, nil, tables, nil, nil, nil};
+    for (int i = plan->count - 1; i >= 0; i--) {
+        Params pp = base;
+        pp.log_nq = plan->log_nq[i];
+        pp.rb = plan->rb[i];
+        dispatch(enc, inv_strided[pp.rb], &pp, ibufs, strided_groups(base.stride, pp.rb), 3,
+                 strided_threads(pp.rb));
+    }
+    __unsafe_unretained id<MTLBuffer> cbufs[6] = {work, outw, carry, nil, totals, nil};
+    uint32_t tg = 256;
+    uint32_t groups = (base.nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
+    dispatch(enc, crt_carry, &base, cbufs, (base.nblocks + tg - 1) / tg, 1, tg);
+    dispatch(enc, carry_scan, &base, cbufs, groups, 1, SCAN_GROUP);
+    dispatch(enc, carry_groups, &base, cbufs, 1, 1, 32);
+    dispatch(enc, carry_resolve, &base, cbufs, (base.nblocks + tg - 1) / tg, 1, tg);
+}
+
+// Smallest supported log2 transform length for `coefficients` points, or -1.
+static int transform_bits(uint64_t coefficients) {
+    int log_n = CONTIG_BITS;
+    while ((1ull << log_n) < coefficients) log_n++;
+    return log_n > ROOT_BITS ? -1 : log_n;
+}
+
+// Parameters for a transform of 2^log_n points whose result has nw words.
+static Params params_for(int log_n, uint64_t nw) {
+    Params base = {0};
+    uint64_t L = 1ull << log_n;
+    base.log_n = (uint32_t)log_n;
+    base.stride = (uint32_t)L;
+    base.nw = (uint32_t)nw;
+    base.nblocks = (uint32_t)((nw + CARRY_BLOCK - 1) / CARRY_BLOCK);
+    for (int i = 0; i < 3; i++) {
+        uint64_t p = PRIMES[i];
+        base.scale[i] = (uint32_t)(pow_mod(L % p, p - 2, p) * pow_mod(2, 64, p) % p);
+    }
+    return base;
+}
+
+static id<MTLCommandQueue> next_queue(void) {
+    // Separate queues let products from different threads run concurrently.
+    static _Atomic uint32_t next;
+    return queues[next++ % queues.count];
 }
 
 // out receives an + bn limbs. Returns 0 on success, nonzero when the size is
@@ -342,62 +397,35 @@ static void forward(id<MTLComputeCommandEncoder> c, id<MTLBuffer> work, id<MTLBu
 int pigpu_mul(uint64_t *out, const uint64_t *a, size_t an, const uint64_t *b, size_t bn) {
     if (!device || an == 0 || bn == 0) return -1;
     uint64_t na = 2 * (uint64_t)an, nb = 2 * (uint64_t)bn, nw = na + nb;
-    uint32_t log_n = CONTIG_BITS;
-    while ((1ull << log_n) < nw - 1) log_n++;
-    if (log_n > ROOT_BITS) return -1;
+    int log_n = transform_bits(nw - 1);
+    if (log_n < 0) return -1;
     uint64_t L = 1ull << log_n;
     int square = a == b && an == bn;
     @autoreleasepool {
+        Params base = params_for(log_n, nw);
+        uint32_t groups = (base.nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
         id<MTLBuffer> in_a = take(na * 4);
         id<MTLBuffer> in_b = square ? nil : take(nb * 4);
         id<MTLBuffer> work_a = square ? nil : take(3 * L * 4);
         id<MTLBuffer> work_b = take(3 * L * 4);
         id<MTLBuffer> outw = take(nw * 4);
-        uint32_t nblocks = (uint32_t)((nw + CARRY_BLOCK - 1) / CARRY_BLOCK);
-        uint32_t groups = (nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
-        id<MTLBuffer> carry = take((uint64_t)nblocks * 4);
-        id<MTLBuffer> totals = take((uint64_t)groups * 4);
+        id<MTLBuffer> carry = take((uint64_t)base.nblocks * 4);
+        id<MTLBuffer> totals = take((uint64_t)(groups + 1) * 4);
         copy(in_a.contents, a, an * 8);
         if (!square) copy(in_b.contents, b, bn * 8);
 
-        Params base = {0};
-        base.log_n = log_n;
-        base.stride = (uint32_t)L;
-        base.nw = (uint32_t)nw;
-        base.nblocks = nblocks;
-        for (int i = 0; i < 3; i++) {
-            uint64_t p = PRIMES[i];
-            base.scale[i] = (uint32_t)(pow_mod(L % p, p - 2, p) * pow_mod(2, 64, p) % p);
-        }
         Plan plan = plan_for(log_n);
-
-        // Separate queues let products from different threads run concurrently.
-        static _Atomic uint32_t next_queue;
-        id<MTLCommandQueue> queue = queues[next_queue++ % queues.count];
-        id<MTLCommandBuffer> cmd = [queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cmd = [next_queue() commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (square) {
             Params sq = base;
             sq.flags = FLAG_SQUARE;
-            forward(enc, work_b, in_a, (uint32_t)na, &plan, sq, 1, work_b);
+            forward(enc, work_b, in_a, (uint32_t)na, &plan, sq, mul_contig, work_b, nil);
         } else {
-            forward(enc, work_a, in_a, (uint32_t)na, &plan, base, 0, nil);
-            forward(enc, work_b, in_b, (uint32_t)nb, &plan, base, 1, work_a);
+            forward(enc, work_a, in_a, (uint32_t)na, &plan, base, fwd_contig, nil, nil);
+            forward(enc, work_b, in_b, (uint32_t)nb, &plan, base, mul_contig, work_a, nil);
         }
-        __unsafe_unretained id<MTLBuffer> ibufs[5] = {work_b, nil, tables, nil, nil};
-        for (int i = plan.count - 1; i >= 0; i--) {
-            Params pp = base;
-            pp.log_nq = plan.log_nq[i];
-            pp.rb = plan.rb[i];
-            dispatch(enc, inv_strided[pp.rb], &pp, ibufs, strided_groups(base.stride, pp.rb), 3,
-                     strided_threads(pp.rb));
-        }
-        __unsafe_unretained id<MTLBuffer> cbufs[5] = {work_b, outw, carry, nil, totals};
-        uint32_t tg = 256;
-        dispatch(enc, crt_carry, &base, cbufs, (nblocks + tg - 1) / tg, 1, tg);
-        dispatch(enc, carry_scan, &base, cbufs, groups, 1, SCAN_GROUP);
-        dispatch(enc, carry_groups, &base, cbufs, 1, 1, 32);
-        dispatch(enc, carry_resolve, &base, cbufs, (nblocks + tg - 1) / tg, 1, tg);
+        inverse(enc, work_b, &plan, base, outw, carry, totals);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -414,3 +442,210 @@ int pigpu_mul(uint64_t *out, const uint64_t *a, size_t an, const uint64_t *b, si
     }
 }
 
+// Transforms b at length 2^log_n and keeps it on the GPU for any number of
+// pigpu_mul_prepared calls, until pigpu_release. Returns NULL on failure.
+void *pigpu_prepare(const uint64_t *b, size_t bn, int log_n) {
+    if (!device || bn == 0 || log_n < CONTIG_BITS || log_n > ROOT_BITS) return NULL;
+    uint64_t nb = 2 * (uint64_t)bn;
+    @autoreleasepool {
+        id<MTLBuffer> in_b = take(nb * 4);
+        id<MTLBuffer> work = [device newBufferWithLength:3ull << (log_n + 2)
+                                                 options:MTLResourceStorageModeShared];
+        if (!work) {
+            give(in_b);
+            return NULL;
+        }
+        copy(in_b.contents, b, bn * 8);
+        Params base = params_for(log_n, 0);
+        Plan plan = plan_for(log_n);
+        id<MTLCommandBuffer> cmd = [next_queue() commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        forward(enc, work, in_b, (uint32_t)nb, &plan, base, fwd_contig, nil, nil);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        give(in_b);
+        if (cmd.status != MTLCommandBufferStatusCompleted) return NULL;
+        return (__bridge_retained void *)work;
+    }
+}
+
+void pigpu_release(void *prepared) {
+    if (prepared) (void)(__bridge_transfer id<MTLBuffer>)prepared;
+}
+
+// out receives an + bn limbs: a times the bn-limb operand prepared at length
+// 2^log_n, which must fit the product. Returns 0 on success.
+int pigpu_mul_prepared(uint64_t *out, const uint64_t *a, size_t an, void *prepared, size_t bn,
+                       int log_n) {
+    if (!device || !prepared || an == 0) return -1;
+    uint64_t na = 2 * (uint64_t)an, nw = na + 2 * (uint64_t)bn;
+    if (nw - 1 > (1ull << log_n)) return -1;
+    id<MTLBuffer> other = (__bridge id<MTLBuffer>)prepared;
+    @autoreleasepool {
+        Params base = params_for(log_n, nw);
+        uint32_t groups = (base.nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
+        id<MTLBuffer> in_a = take(na * 4);
+        id<MTLBuffer> work = take(3ull << (log_n + 2));
+        id<MTLBuffer> outw = take(nw * 4);
+        id<MTLBuffer> carry = take((uint64_t)base.nblocks * 4);
+        id<MTLBuffer> totals = take((uint64_t)(groups + 1) * 4);
+        copy(in_a.contents, a, an * 8);
+        Plan plan = plan_for(log_n);
+        id<MTLCommandBuffer> cmd = [next_queue() commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        forward(enc, work, in_a, (uint32_t)na, &plan, base, mul_contig, other, nil);
+        inverse(enc, work, &plan, base, outw, carry, totals);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        int status = cmd.status == MTLCommandBufferStatusCompleted ? 0 : -2;
+        if (status == 0) copy(out, outw.contents, nw * 4);
+        give(in_a);
+        give(work);
+        give(outw);
+        give(carry);
+        give(totals);
+        return status;
+    }
+}
+
+// 32-bit words of a `limbs`-limb operand shifted left by `shift` bits.
+static uint64_t words_for(size_t limbs, uint64_t shift) {
+    return shift / 32 + 2 * (uint64_t)limbs + (shift % 32 ? 1 : 0);
+}
+
+// Writes the operand shifted left by `shift` bits as words_for(len, shift)
+// 32-bit words at dst.
+static void copy_shifted(uint32_t *dst, const uint64_t *limbs, size_t len, uint64_t shift) {
+    uint64_t skip = shift / 32;
+    uint32_t bits = shift % 32;
+    if (skip) memset(dst, 0, skip * 4);
+    dst += skip;
+    if (!bits) {
+        copy(dst, limbs, len * 8);
+        return;
+    }
+    const uint32_t *src = (const uint32_t *)limbs;
+    uint64_t n = 2 * (uint64_t)len;
+    const uint64_t chunk = 1u << 20;
+    size_t parts = (size_t)((n + chunk - 1) / chunk);
+    dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        uint64_t end = (i + 1) * chunk < n ? (i + 1) * chunk : n;
+        for (uint64_t j = i * chunk; j < end; j++)
+            dst[j] = (src[j] << bits) | (j ? src[j - 1] >> (32 - bits) : 0);
+    });
+    dst[n] = src[n - 1] >> (32 - bits);
+}
+
+typedef struct {
+    const uint64_t *limbs;
+    size_t len;
+} Operand;
+
+// One binary-splitting merge: t = (t1 << shift) q2 +- p1 t2, p = p1 p2 and
+// q = q1 q2 on magnitudes, with p skipped when p2 is empty. The products
+// share transforms: q2's serves t and q, p1's serves t and p, and t's two
+// products are summed before a single inverse transform. p and q take their
+// own transforms when theirs differ in length from t's.
+//
+// Outputs receive t_len, p_len and q_len limbs. With subtract set, t is the
+// difference, which must not be negative. Returns 0 on success, 1 when the
+// difference was negative, and another nonzero value when the GPU declined.
+int pigpu_merge(const Operand *t1, uint64_t shift, const Operand *q2, const Operand *p1,
+                const Operand *t2, const Operand *p2, const Operand *q1, int subtract,
+                uint64_t *t, size_t t_len, uint64_t *p, size_t p_len, uint64_t *q,
+                size_t q_len) {
+    if (!device || !t1->len || !q2->len || !p1->len || !t2->len || !q1->len) return -1;
+    int need_p = p2->len != 0;
+    uint64_t w_t1 = words_for(t1->len, shift), w_q2 = 2 * (uint64_t)q2->len,
+             w_p1 = 2 * (uint64_t)p1->len, w_t2 = 2 * (uint64_t)t2->len,
+             w_p2 = 2 * (uint64_t)p2->len, w_q1 = 2 * (uint64_t)q1->len;
+    uint64_t c_x = w_t1 + w_q2 - 1, c_y = w_p1 + w_t2 - 1;
+    int lt = transform_bits(c_x > c_y ? c_x : c_y);
+    int lp = need_p ? transform_bits(w_p1 + w_p2 - 1) : 0;
+    int lq = transform_bits(w_q1 + w_q2 - 1);
+    if (lt < 0 || lp < 0 || lq < 0) return -1;
+    uint64_t nw_t = 2 * (uint64_t)t_len, nw_p = 2 * (uint64_t)p_len, nw_q = 2 * (uint64_t)q_len;
+    // Buffers fit the longest transform; q's can be longer than t's.
+    int longest = lt > lp ? lt : lp;
+    if (lq > longest) longest = lq;
+    uint64_t L = 1ull << longest;
+    @autoreleasepool {
+        Params bt = params_for(lt, nw_t);
+        bt.flags = subtract ? FLAG_SIGNED : 0;
+        Params bp = params_for(lp ? lp : lt, nw_p);
+        Params bq = params_for(lq, nw_q);
+        Plan plan_t = plan_for(lt), plan_p = plan_for(bp.log_n), plan_q = plan_for(lq);
+        uint32_t groups_t = (bt.nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
+        uint32_t groups_p = (bp.nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
+        uint32_t groups_q = (bq.nblocks + SCAN_GROUP - 1) / SCAN_GROUP;
+
+        id<MTLBuffer> in_t1 = take(w_t1 * 4), in_q2 = take(w_q2 * 4), in_p1 = take(w_p1 * 4),
+                      in_t2 = take(w_t2 * 4), in_q1 = take(w_q1 * 4);
+        id<MTLBuffer> in_p2 = need_p ? take(w_p2 * 4) : nil;
+        // p1's transform reuses q2's buffer once t1's product has consumed it,
+        // unless q still needs it; the root merge then holds three buffers.
+        int share_q = lq == lt;
+        id<MTLBuffer> fq2 = take(3 * L * 4), fp1 = share_q ? take(3 * L * 4) : fq2,
+                      wa = take(3 * L * 4), wb = take(3 * L * 4);
+        id<MTLBuffer> out_t = take(nw_t * 4), out_p = need_p ? take(nw_p * 4) : nil,
+                      out_q = take(nw_q * 4);
+        uint32_t nblocks = bt.nblocks > bp.nblocks ? bt.nblocks : bp.nblocks;
+        if (bq.nblocks > nblocks) nblocks = bq.nblocks;
+        id<MTLBuffer> carry = take((uint64_t)nblocks * 4);
+        id<MTLBuffer> tot_t = take((groups_t + 1) * 4), tot_p = take((groups_p + 1) * 4),
+                      tot_q = take((groups_q + 1) * 4);
+        copy_shifted(in_t1.contents, t1->limbs, t1->len, shift);
+        copy(in_q2.contents, q2->limbs, q2->len * 8);
+        copy(in_p1.contents, p1->limbs, p1->len * 8);
+        copy(in_t2.contents, t2->limbs, t2->len * 8);
+        copy(in_q1.contents, q1->limbs, q1->len * 8);
+        if (need_p) copy(in_p2.contents, p2->limbs, p2->len * 8);
+
+        id<MTLCommandBuffer> cmd = [next_queue() commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        // t: wa holds the pointwise product of t1 and q2, which the product of
+        // p1 and t2 in wb is added to or subtracted from.
+        forward(enc, fq2, in_q2, (uint32_t)w_q2, &plan_t, bt, fwd_contig, nil, nil);
+        forward(enc, wa, in_t1, (uint32_t)w_t1, &plan_t, bt, prod_contig, fq2, nil);
+        forward(enc, fp1, in_p1, (uint32_t)w_p1, &plan_t, bt, fwd_contig, nil, nil);
+        Params acc = bt;
+        acc.flags = subtract ? FLAG_SUB : FLAG_ADD;
+        forward(enc, wb, in_t2, (uint32_t)w_t2, &plan_t, acc, mul_contig, fp1, wa);
+        inverse(enc, wb, &plan_t, bt, out_t, carry, tot_t);
+        if (need_p) {
+            if (lp == lt) {
+                forward(enc, wa, in_p2, (uint32_t)w_p2, &plan_t, bp, mul_contig, fp1, nil);
+            } else {
+                forward(enc, wb, in_p1, (uint32_t)w_p1, &plan_p, bp, fwd_contig, nil, nil);
+                forward(enc, wa, in_p2, (uint32_t)w_p2, &plan_p, bp, mul_contig, wb, nil);
+            }
+            inverse(enc, wa, &plan_p, bp, out_p, carry, tot_p);
+        }
+        if (share_q) {
+            forward(enc, wb, in_q1, (uint32_t)w_q1, &plan_t, bq, mul_contig, fq2, nil);
+        } else {
+            forward(enc, wa, in_q2, (uint32_t)w_q2, &plan_q, bq, fwd_contig, nil, nil);
+            forward(enc, wb, in_q1, (uint32_t)w_q1, &plan_q, bq, mul_contig, wa, nil);
+        }
+        inverse(enc, wb, &plan_q, bq, out_q, carry, tot_q);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        int status = cmd.status == MTLCommandBufferStatusCompleted ? 0 : -2;
+        // Carry state 0 out of the top word is a borrow: the difference was
+        // negative.
+        if (status == 0 && ((uint32_t *)tot_t.contents)[groups_t] != 1) status = 1;
+        if (status == 0) {
+            copy(t, out_t.contents, nw_t * 4);
+            if (need_p) copy(p, out_p.contents, nw_p * 4);
+            copy(q, out_q.contents, nw_q * 4);
+        }
+        id<MTLBuffer> used[] = {in_t1, in_q2, in_p1, in_t2, in_q1, in_p2, fq2, wa, wb,
+                                out_t, out_p, out_q, carry, tot_t, tot_p, tot_q,
+                                share_q ? fp1 : nil};
+        for (size_t i = 0; i < sizeof used / sizeof used[0]; i++) give(used[i]);
+        return status;
+    }
+}

@@ -93,7 +93,26 @@ operand's last forward pass, the pointwise product and the first inverse pass
 are fused into one kernel. Recombination writes 32-bit words in blocks; each
 block's carry behaviour is a map from carry-in to carry-out, and a parallel
 prefix composition of those maps resolves carries even across long runs of
-all-ones words.
+all-ones or all-zero words.
+
+A series merge runs its products as one GPU pass that shares transforms.
+\(Q_2\)'s transform serves both \(T_1Q_2\) and \(Q_1Q_2\), and \(P_1\)'s
+serves both \(P_1T_2\) and \(P_1P_2\). The two products of \(T\) are added
+or subtracted pointwise before a single inverse transform, with \(T_1\)
+shifted by \(Q_2\)'s power of two as it is copied in. A merge then takes
+six forward and three inverse transforms instead of eight and four; \(P\)
+or \(Q\) takes its own transforms when its product needs a different
+length from \(T\)'s. The sum stays exact because each product's coefficients
+are below \(L\,2^{63}\). When the two terms of \(T\) have opposite signs, which happens whenever the
+left range has an odd number of terms, coefficients may be negative:
+a residue above \(p_0p_1p_2/2\) stands for a negative value, and carries
+between blocks then range from \(-1\) to \(3\). The left term dominates, so
+the difference is never negative in practice; if it were, the GPU would
+report a borrow out of the top word and the merge would rerun on the CPU.
+
+Decimal conversion multiplies every fraction at one tree level by the same
+power of ten, so each power's forward transform is computed once, while
+the series runs, and kept on the GPU for those products.
 
 GPU buffers are pooled by size class. A command buffer that first touches a
 freshly allocated buffer waits while the system maps its pages, which can
