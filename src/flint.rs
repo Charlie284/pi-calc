@@ -1,4 +1,5 @@
 use libmimalloc_sys as mi;
+use rug::integer::IntegerExt64;
 use rug::Integer;
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_int, c_long};
@@ -93,8 +94,19 @@ unsafe extern "C" fn gmp_free(ptr: *mut c_void, _size: usize) {
     unsafe { mi::mi_free(ptr) }
 }
 
+// mimalloc's mi_option_purge_delay (v3 option index 15).
+const MI_OPTION_PURGE_DELAY: c_int = 15;
+
+unsafe extern "C" {
+    fn mi_option_set(option: c_int, value: c_long);
+}
+
 pub fn use_mimalloc() {
     unsafe {
+        // Huge temporaries are freed and reallocated constantly. With the
+        // default 10 ms delay their pages go back to the OS in between and
+        // fault in again on the next allocation; keep them for a second.
+        mi_option_set(MI_OPTION_PURGE_DELAY, 1000);
         gmp_mpfr_sys::gmp::set_memory_functions(Some(gmp_alloc), Some(gmp_realloc), Some(gmp_free));
         flint3_sys::__flint_set_all_memory_functions(
             Some(mi::mi_malloc),
@@ -169,6 +181,34 @@ fn flint_mul(left: &Integer, right: &Integer, workers: usize) -> Integer {
     let mut out = Integer::with_capacity((xn + yn) * 64);
     let out_raw = unsafe { &mut *out.as_raw_mut().cast::<MpzRaw>() };
     let same = std::ptr::eq(left, right);
+    if xn + yn >= GPU_MIN_LIMBS && crate::gpu::ready() && !CPU_ONLY.with(|cpu| cpu.get()) {
+        let done = unsafe {
+            let dst = std::slice::from_raw_parts_mut(out_raw.limbs, xn + yn);
+            let a = std::slice::from_raw_parts(left_raw.limbs, xn);
+            let b = if same {
+                a
+            } else {
+                std::slice::from_raw_parts(right_raw.limbs, yn)
+            };
+            crate::gpu::multiply(dst, a, b)
+        };
+        if done {
+            let mut zn = xn + yn;
+            while zn > 1 && unsafe { *out_raw.limbs.add(zn - 1) } == 0 {
+                zn -= 1;
+            }
+            let negative = (left_raw.size < 0) != (right_raw.size < 0);
+            out_raw.size = if negative {
+                -(zn as c_int)
+            } else {
+                zn as c_int
+            };
+            if let Some(start) = start {
+                record_gpu(start.elapsed());
+            }
+            return out;
+        }
+    }
     let top = unsafe {
         if same && xn == yn {
             _flint_mpn_sqr(out_raw.limbs, left_raw.limbs, xn as c_long)
@@ -196,6 +236,20 @@ fn flint_mul(left: &Integer, right: &Integer, workers: usize) -> Integer {
         record_mul(workers, start.elapsed());
     }
     out
+}
+
+// Products with at least this many limbs in total go to the GPU. Below it a
+// GPU product costs about as much as a FLINT product on one core, and the
+// cores are the busier resource while the series leaves are computed.
+const GPU_MIN_LIMBS: usize = 6_144;
+
+static GPU_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_gpu(elapsed: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    GPU_CALLS.fetch_add(1, Relaxed);
+    GPU_NS.fetch_add(elapsed.as_nanos() as u64, Relaxed);
 }
 
 struct MulStats {
@@ -235,6 +289,11 @@ pub fn print_mul_stats() {
         MUL_STATS.time_ns.load(Relaxed) as f64 / 1e9,
         MUL_STATS.single_worker_time_ns.load(Relaxed) as f64 / 1e9,
     );
+    eprintln!(
+        "profile: gpu mul calls={} total={:.3}s",
+        GPU_CALLS.load(Relaxed),
+        GPU_NS.load(Relaxed) as f64 / 1e9
+    );
 }
 
 pub fn multiply_with_workers(left: &Integer, right: &Integer, workers: usize) -> Integer {
@@ -245,12 +304,96 @@ pub fn multiply_with_workers(left: &Integer, right: &Integer, workers: usize) ->
     }
 }
 
+/// Multiplies on the CPU with FLINT's thread pool, leaving the GPU free.
+pub fn multiply_cpu(left: &Integer, right: &Integer, workers: usize) -> Integer {
+    CPU_ONLY.with(|cpu| cpu.set(true));
+    let product = multiply_with_workers(left, right, workers);
+    CPU_ONLY.with(|cpu| cpu.set(false));
+    product
+}
+
+thread_local! {
+    static CPU_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn multiply(left: &Integer, right: &Integer) -> Integer {
     multiply_with_workers(
         left,
         right,
         std::thread::available_parallelism().map_or(1, usize::from),
     )
+}
+
+// Approximates 2^(2p) / D_p, where D_p is d scaled by a power of two to
+// exactly p bits, within a few units. Each Newton step doubles the
+// precision with one p x p/2 and one p/2 x p/2 product; truncating the
+// correction's operands to p - h + 64 bits costs well under one unit.
+fn reciprocal(d: &Integer, p: u64) -> Integer {
+    let s = d.significant_bits_64();
+    let dp = if s >= p {
+        Integer::from(d >> (s - p) as usize)
+    } else {
+        Integer::from(d << (p - s) as usize)
+    };
+    if p <= 32_768 {
+        return (Integer::from(1) << (2 * p) as usize) / dp;
+    }
+    let h = p / 2 + 64;
+    let xh = reciprocal(d, h);
+    // 2^(p+h) - D_p X_h is the scaled residual 1 - D x, about 2^p in size.
+    let residual = (Integer::from(1) << (p + h) as usize) - multiply(&dp, &xh);
+    // X_p = X_h 2^(p-h) + X_h residual / 2^(2h); the correction is about
+    // 2^(p-h) and needs only that many bits plus a guard.
+    let keep = p - h + 64;
+    let x_cut = xh.significant_bits_64().saturating_sub(keep);
+    let r_cut = residual.significant_bits_64().saturating_sub(keep);
+    let correction = multiply(
+        &Integer::from(&xh >> x_cut as usize),
+        &Integer::from(&residual >> r_cut as usize),
+    );
+    let scale = x_cut + r_cut;
+    let correction = if scale >= 2 * h {
+        correction << (scale - 2 * h) as usize
+    } else {
+        correction >> (2 * h - scale) as usize
+    };
+    (xh << (p - h) as usize) + correction
+}
+
+/// A reciprocal of d good for quotients of up to `quotient_bits` bits.
+pub struct Reciprocal {
+    x: Integer,
+    p: u64,
+    s: u64,
+}
+
+pub fn reciprocal_for(d: &Integer, quotient_bits: u64) -> Reciprocal {
+    let p = quotient_bits + 64;
+    Reciprocal {
+        x: reciprocal(d, p),
+        p,
+        s: d.significant_bits_64(),
+    }
+}
+
+/// floor(n / d) for positive n, d, possibly one too small or too large.
+/// Large products run through `multiply`, so they use the GPU when it is
+/// available.
+pub fn quotient(n: &Integer, r: &Reciprocal) -> Integer {
+    let bn = n.significant_bits_64();
+    assert!(
+        bn < r.p - 64 + r.s,
+        "reciprocal precision too low for quotient"
+    );
+    // N / D = N 2^(p-s) / D_p ~ N X / 2^(p+s); bits of N below the
+    // quotient's precision do not matter.
+    let cut = bn.saturating_sub(r.p + 64);
+    let product = multiply(&Integer::from(n >> cut as usize), &r.x);
+    product >> (r.p + r.s - cut) as usize
+}
+
+pub fn gpu_division() -> bool {
+    crate::gpu::ready()
 }
 
 pub fn divide(left: &Integer, right: &Integer) -> Integer {
@@ -291,7 +434,46 @@ pub fn decimal_string(value: &Integer) -> String {
     }
 }
 
+// X with X / 2^p within a few units in the last place of 1 / sqrt(a). Newton's
+// step x' = x + x (1 - a x^2) / 2 doubles the precision, so each level needs
+// only half the bits of the next.
+fn inverse_sqrt(a: u32, p: u64) -> Integer {
+    if p <= 32_768 {
+        return ((Integer::from(1) << (2 * p) as usize) / a).sqrt();
+    }
+    let h = p / 2 + 64;
+    let xh = inverse_sqrt(a, h);
+    // 2^(2h) - a X_h^2 is the scaled residual 1 - a x^2, about 2^h in size.
+    let residual = (Integer::from(1) << (2 * h) as usize) - multiply(&xh, &xh) * a;
+    // X_p = X_h 2^(p-h) + X_h residual / 2^(3h+1-p); the correction is about
+    // 2^(p-h) and needs only that many bits plus a guard.
+    let keep = p - h + 64;
+    let x_cut = xh.significant_bits_64().saturating_sub(keep);
+    let r_cut = residual.significant_bits_64().saturating_sub(keep);
+    let correction = multiply(
+        &Integer::from(&xh >> x_cut as usize),
+        &Integer::from(&residual >> r_cut as usize),
+    );
+    let scale = x_cut + r_cut;
+    let shift = 3 * h + 1 - p;
+    let correction = if scale >= shift {
+        correction << (scale - shift) as usize
+    } else {
+        correction >> (shift - scale) as usize
+    };
+    (xh << (p - h) as usize) + correction
+}
+
+/// floor(sqrt(10005) 2^bits), possibly one too small or too large.
 pub fn sqrt_10005(bits: usize, workers: usize) -> Integer {
+    // With the GPU, a Newton iteration on its products leaves the CPU to the
+    // series; FLINT's square root would take several of its cores. Waiting
+    // for GPU setup costs less than running the large products on the CPU.
+    if crate::gpu::wait() {
+        const GUARD: usize = 80;
+        let x = inverse_sqrt(10_005, (bits + GUARD) as u64);
+        return (x * 10_005u32) >> GUARD;
+    }
     use_workers(workers);
     let mut value: flint3_sys::arb_struct = unsafe { std::mem::zeroed() };
     let mut root = Fmpz::new();
@@ -311,4 +493,60 @@ pub fn sqrt_10005(bits: usize, workers: usize) -> Integer {
         flint3_sys::arb_clear(&mut value);
     }
     root.to_integer()
+}
+
+#[cfg(test)]
+mod tests {
+    use rug::Integer;
+
+    #[test]
+    fn newton_square_root_is_within_one_of_floor() {
+        use_mimalloc_once();
+        for bits in [1_000usize, 40_000, 300_000, 2_000_000] {
+            let x = super::inverse_sqrt(10_005, (bits + 80) as u64);
+            let newton = (x * 10_005u32) >> 80;
+            // floor(sqrt(10005 * 4^bits)), exactly.
+            let exact = (Integer::from(10_005) << (2 * bits)).sqrt();
+            let error = Integer::from(&newton - &exact);
+            assert!(error.clone().abs() <= 1, "bits {bits}: off by {error}");
+        }
+    }
+
+    #[test]
+    fn newton_quotient_is_within_one_of_floor() {
+        use_mimalloc_once();
+        let mut x = 0x2545f4914f6cdd1du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for (n_limbs, d_limbs) in [
+            (3usize, 2usize),
+            (1200, 700),
+            (20_000, 9_000),
+            (90_000, 60_000),
+        ] {
+            let n = Integer::from_digits(
+                &(0..n_limbs).map(|_| next()).collect::<Vec<_>>(),
+                rug::integer::Order::Lsf,
+            );
+            let d = Integer::from_digits(
+                &(0..d_limbs).map(|_| next()).collect::<Vec<_>>(),
+                rug::integer::Order::Lsf,
+            );
+            let quotient_bits = n.significant_bits() as u64 - d.significant_bits() as u64 + 2;
+            let r = super::reciprocal_for(&d, quotient_bits);
+            let q = super::quotient(&n, &r);
+            let exact = Integer::from(&n / &d);
+            let error = Integer::from(&q - &exact).abs();
+            assert!(error <= 1, "{n_limbs}/{d_limbs} limbs off by {error}");
+        }
+    }
+
+    fn use_mimalloc_once() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(super::use_mimalloc);
+    }
 }

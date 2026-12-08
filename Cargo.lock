@@ -86,6 +86,7 @@ dependencies = [
 name = "pi-calc"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "flint3-sys",
  "gmp-mpfr-sys",
  "libmimalloc-sys",

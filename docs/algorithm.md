@@ -51,14 +51,62 @@ P = P_1P_2, \qquad Q = Q_1Q_2, \qquad T = T_1Q_2 + P_1T_2.
 If \(g\) divides both \(P_1\) and \(Q_2\), it divides all three merge
 results. The implementation divides those two inputs by \(g\) before
 multiplying, preserving \(P/Q\) and \(T/Q\) while keeping the operands
-smaller. A sieve supplies odd prime factors, which are collected once per
-64-term block and merged in sorted order. Since \(P\) is always odd,
-powers of two in \(Q\) are kept as a shift count. Cancellation is used only
-below the top few levels of the tree; near the root, exact division and factor
-bookkeeping cost more than the extra operand reduction saves. The two halves
-of large ranges run on bounded scoped threads. Inside a merge the products run
-one at a time with a bounded share of FLINT workers, which avoids oversubscribing
-the FFT thread pool. See [Bellard's description of factor cancellation](https://bellard.org/pi/pi2700e9/pipcrecord.pdf).
+smaller. A sieve, built in parallel segments, supplies odd prime factors,
+which are collected once per 64-term block and merged in sorted order. Since
+\(P\) is always odd, powers of two in \(Q\) are kept as a shift count.
+Cancellation is used only in ranges of at most 2048 terms and only for primes
+up to 4096; above those bounds, the exact divisions and factor bookkeeping
+cost more CPU time than the smaller operands save.
+
+Ranges of up to eight terms are not split. They accumulate one term at a time,
+\(P' = P\,p(k)\), \(Q' = Q\,q(k)\) and \(T' = T\,q(k) \pm P'(Ak+B)\),
+using in-place products by single words, which avoids the allocations of a
+merge tree at the leaves.
+
+For parallelism the series is cut into about sixteen chunks per thread, with
+cut points chosen so chunks carry about the same number of bits rather than
+the same number of terms. The chunks are the leaves of a binary merge tree.
+One thread per core takes chunks in order, and whichever thread finishes
+the second half of a tree node merges it. A thread slowed by an efficiency
+core or other load takes fewer chunks rather than holding up every merge above
+a fixed share of the work. More threads than cores would add no balance and
+would starve the work that starts alongside the series, such as GPU setup.
+
+## GPU multiplication
+
+On macOS, products whose operands total at least 6144 limbs run on the GPU
+through Metal (`src/gpu`). Operands are cut into 32-bit coefficients and multiplied by
+number-theoretic transforms modulo the primes \(7\cdot2^{26}+1\),
+\(27\cdot2^{26}+1\) and \(15\cdot2^{27}+1\), each below \(2^{31}\).
+A cyclic convolution of \(L \le 2^{26}\) coefficients is exact after
+Chinese remaindering because every coefficient is below
+\(L\,2^{64} < p_0p_1p_2 \approx 2^{90.5}\).
+
+A transform of \(2^n\) points runs as strided passes over the top
+\(n-12\) bits and one contiguous 4096-point pass. Each thread keeps sixteen
+points in registers and applies four radix-2 stages between threadgroup-memory
+exchanges; the register networks are written out in full because the Metal
+compiler spills looped versions to memory. The forward transform is
+decimation in frequency into bit-reversed order and the inverse is decimation
+in time back to natural order, so no permutation pass is needed. The second
+operand's last forward pass, the pointwise product and the first inverse pass
+are fused into one kernel. Recombination writes 32-bit words in blocks; each
+block's carry behaviour is a map from carry-in to carry-out, and a parallel
+prefix composition of those maps resolves carries even across long runs of
+all-ones words.
+
+GPU buffers are pooled by size class. A command buffer that first touches a
+freshly allocated buffer waits while the system maps its pages, which can
+take tens of milliseconds for the largest transforms, so the transform buffers
+for the largest products are allocated and touched during the first few
+hundred milliseconds, while the GPU is otherwise idle. Large operands are
+copied in and out of GPU buffers on several cores.
+
+Smaller products, and every product when the GPU is unavailable or the size
+exceeds \(2^{26}\) coefficients, use FLINT on the CPU. Metal and Foundation
+are loaded with `dlopen` when GPU setup starts rather than linked, since
+linking them adds about a millisecond to every launch, including the short
+runs that never use the GPU.
 
 ## Precision and output
 
@@ -71,27 +119,33 @@ x =
 \right\rfloor.
 \]
 
-FLINT's Newton square root runs alongside the series. The series
+The square root runs alongside the series. With the GPU it is a Newton
+iteration for \(1/\sqrt{10005}\) whose products run on the GPU, since
+FLINT's square root would take several CPU cores while the series needs
+them; without the GPU it is FLINT's. The series
 alternates, with \(|T_1/T_0| < 2\cdot10^{-14}\) and
 \(|T_k/T_{k-1}| < 10^{-14.181}\) for \(k\ge2\). The first omitted term
 bounds the tail, so the two extra terms put the resulting error in pi
 well below one binary unit at the requested precision plus guard digits.
-The root loses less than one unit before multiplication by
-\(426880Q/T < 0.032\), and the final division loses less than one unit.
+The root is within two units of exact before multiplication by
+\(426880Q/T < 0.032\). The final division uses a Newton reciprocal of
+\(T\) whose products run on the GPU, and returns a quotient within one unit
+of the exact floor; without the GPU, FLINT's division loses less than one unit.
 Before division, Q and T are both truncated past three limbs beyond the
 output precision; that common rescaling changes the quotient by orders of
 magnitude less than one ulp. Together, these bounds keep the error below
-two units in the bit position corresponding to the requested precision plus
+three units in the bit position corresponding to the requested precision plus
 guard digits. If the limb-aligned scale \(b\) is larger than that requested
 precision, the additional low bits are representation padding. They make
 chunk extraction cheaper, but the series-tail bound is not claimed at that
 padded scale.
 
-Decimal conversion uses a parallel binary tree. The output is divided into
-fixed-width chunks and the powers \(10^k,10^{2k},10^{4k},\ldots\) are
-computed once, overlapping the series. At each tree level, multiplication by
-the appropriate power separates the lower half of the remaining digits without
-division; the upper and lower halves then convert independently. FLINT's radix
+Decimal conversion uses a binary tree whose top levels run in parallel. The
+output is divided into fixed-width chunks of at most 12,288 digits and the
+powers \(10^k,10^{2k},10^{4k},\ldots\) are computed once, overlapping the
+series. At each tree level, multiplication by the appropriate power separates
+the lower half of the remaining digits without division; the upper and lower
+halves then convert independently. FLINT's radix
 conversion formats the extracted integers, and chunks are zero-padded to their
 fixed widths.
 
@@ -118,8 +172,11 @@ dividing, and converting large integers.
 
 The implementation uses [GMP](https://gmplib.org/) through the
 [`rug`](https://docs.rs/rug/) crate for the series representation and small arithmetic.
-Large multiplications call FLINT's small-prime FFT directly on GMP limbs; the final division
-uses FLINT's multiplication-based Newton division, and large decimal strings use FLINT's
-radix conversion. FLINT worker threads are sized from the available parallelism, with each
+Large multiplications run on the GPU where available and otherwise call FLINT's small-prime
+FFT directly on GMP limbs; the square root and the final division use Newton iterations
+built on those products (FLINT's division without the GPU), and decimal strings of each chunk use FLINT's radix
+conversion. FLINT worker threads are sized from the available parallelism, with each
 concurrent task given a bounded worker share. GMP, FLINT, and Rust allocations use mimalloc,
-and FLINT thread-local FFT caches are cleaned up before worker threads exit.
+which keeps freed memory for a second before returning it to the system, so large
+temporaries are not faulted in again; FLINT thread-local FFT caches are cleaned up before
+worker threads exit.
