@@ -32,35 +32,197 @@ enum SieveSlots {
     Large(Vec<u32>),
 }
 
-pub struct Sieve(SieveSlots);
+const SMALL_PRIMES: [usize; 17] = [
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61,
+];
+const SMALL_PRIME_IDX: [u8; 32] = [
+    255, 0, 1, 2, 255, 3, 4, 255, 5, 6, 255, 7, 255, 255, 8, 9, 255, 255, 10, 255, 11, 12, 255, 13,
+    255, 255, 14, 255, 255, 15, 16, 255,
+];
 
-impl Sieve {
-    pub fn new(max: usize, threads: usize) -> Self {
-        if max <= (u16::MAX as usize) * (u16::MAX as usize) {
-            Self(SieveSlots::Small(least_odd_divisors::<u16>(max, threads)))
-        } else {
-            Self(SieveSlots::Large(least_odd_divisors::<u32>(max, threads)))
+pub struct FactorBuf {
+    small: [u32; 17],
+    large: Vec<Factor>,
+}
+
+impl FactorBuf {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            small: [0; 17],
+            large: Vec::with_capacity(cap),
         }
     }
 
-    // Appends the prime factors of odd that are at most `limit`.
-    pub fn factor(&self, mut odd: usize, exponent: usize, limit: usize, factors: &mut Vec<Factor>) {
-        while odd > 1 {
-            let least = match &self.0 {
-                SieveSlots::Small(slots) => slots[odd / 2] as usize,
-                SieveSlots::Large(slots) => slots[odd / 2] as usize,
-            };
-            if least == 0 {
-                if odd <= limit {
-                    factors.push(Factor::new(odd, exponent));
+    #[inline]
+    fn add(&mut self, prime: usize, exponent: usize) {
+        if prime <= 61 {
+            let idx = SMALL_PRIME_IDX[prime >> 1] as usize;
+            self.small[idx] += exponent as u32;
+        } else {
+            self.large.push(Factor::new(prime, exponent));
+        }
+    }
+
+    pub fn add_q_constant(&mut self, terms: usize) {
+        let t = terms as u32;
+        self.small[0] += 2 * t; // 3^2
+        self.small[1] += 3 * t; // 5^3
+        self.small[7] += 3 * t; // 23^3
+        self.small[8] += 3 * t; // 29^3
+    }
+
+    pub fn finish(mut self) -> Vec<Factor> {
+        sort_and_collect(&mut self.large);
+        let n_small = self.small.iter().filter(|&&e| e != 0).count();
+        let mut out = Vec::with_capacity(n_small + self.large.len());
+        for (i, &exp) in self.small.iter().enumerate() {
+            if exp != 0 {
+                out.push(Factor::new(SMALL_PRIMES[i], exp as usize));
+            }
+        }
+        out.extend_from_slice(&self.large);
+        out
+    }
+}
+
+pub struct Sieve(SieveSlots);
+
+impl Sieve {
+    #[cfg(test)]
+    pub fn new(max: usize, threads: usize) -> Self {
+        Self::new_with_limit(max, usize::MAX, threads)
+    }
+
+    pub fn new_with_limit(max: usize, max_prime: usize, threads: usize) -> Self {
+        if max <= (u16::MAX as usize) * (u16::MAX as usize) && max_prime <= u16::MAX as usize {
+            Self(SieveSlots::Small(least_odd_divisors::<u16>(
+                max, max_prime, threads,
+            )))
+        } else {
+            Self(SieveSlots::Large(least_odd_divisors::<u32>(
+                max, max_prime, threads,
+            )))
+        }
+    }
+
+    // Accumulates the prime factors of `odd` that are at most `limit` into `buf`.
+    #[inline]
+    pub fn factor_into(&self, mut odd: usize, exponent: usize, limit: usize, buf: &mut FactorBuf) {
+        match &self.0 {
+            SieveSlots::Small(slots) => {
+                while odd > 1 {
+                    let least = slots[odd >> 1] as usize;
+                    if least == 0 {
+                        if odd <= limit {
+                            buf.add(odd, exponent);
+                        }
+                        break;
+                    }
+                    if least > limit {
+                        break;
+                    }
+                    if least <= 61 {
+                        let idx = SMALL_PRIME_IDX[least >> 1] as usize;
+                        buf.small[idx] += exponent as u32;
+                    } else {
+                        buf.large.push(Factor::new(least, exponent));
+                    }
+                    odd /= least;
                 }
-                break;
             }
-            if least > limit {
-                break;
+            SieveSlots::Large(slots) => {
+                while odd > 1 {
+                    let least = slots[odd >> 1] as usize;
+                    if least == 0 {
+                        if odd <= limit {
+                            buf.add(odd, exponent);
+                        }
+                        break;
+                    }
+                    if least > limit {
+                        break;
+                    }
+                    buf.add(least, exponent);
+                    odd /= least;
+                }
             }
-            factors.push(Factor::new(least, exponent));
-            odd /= least;
+        }
+    }
+
+    // Appends the prime factors of odd that are at most `limit`, coalescing
+    // repeated identical factors so the list stays short before sorting.
+    #[cfg(test)]
+    pub fn factor(&self, mut odd: usize, exponent: usize, limit: usize, factors: &mut Vec<Factor>) {
+        let mut cur_p = 0usize;
+        let mut cur_e = 0usize;
+        match &self.0 {
+            SieveSlots::Small(slots) => {
+                while odd > 1 {
+                    let least = slots[odd >> 1] as usize;
+                    if least == 0 {
+                        if odd <= limit {
+                            if odd == cur_p {
+                                cur_e += exponent;
+                            } else {
+                                if cur_p != 0 {
+                                    factors.push(Factor::new(cur_p, cur_e));
+                                }
+                                cur_p = odd;
+                                cur_e = exponent;
+                            }
+                        }
+                        break;
+                    }
+                    if least > limit {
+                        break;
+                    }
+                    if least == cur_p {
+                        cur_e += exponent;
+                    } else {
+                        if cur_p != 0 {
+                            factors.push(Factor::new(cur_p, cur_e));
+                        }
+                        cur_p = least;
+                        cur_e = exponent;
+                    }
+                    odd /= least;
+                }
+            }
+            SieveSlots::Large(slots) => {
+                while odd > 1 {
+                    let least = slots[odd >> 1] as usize;
+                    if least == 0 {
+                        if odd <= limit {
+                            if odd == cur_p {
+                                cur_e += exponent;
+                            } else {
+                                if cur_p != 0 {
+                                    factors.push(Factor::new(cur_p, cur_e));
+                                }
+                                cur_p = odd;
+                                cur_e = exponent;
+                            }
+                        }
+                        break;
+                    }
+                    if least > limit {
+                        break;
+                    }
+                    if least == cur_p {
+                        cur_e += exponent;
+                    } else {
+                        if cur_p != 0 {
+                            factors.push(Factor::new(cur_p, cur_e));
+                        }
+                        cur_p = least;
+                        cur_e = exponent;
+                    }
+                    odd /= least;
+                }
+            }
+        }
+        if cur_p != 0 {
+            factors.push(Factor::new(cur_p, cur_e));
         }
     }
 }
@@ -88,8 +250,8 @@ impl Slot for u32 {
 // Primes up to sqrt(max) come from a small serial sieve; the slots are then
 // filled in independent segments, each crossing off multiples in increasing
 // prime order so the first prime to reach a slot is its least divisor.
-fn least_odd_divisors<T: Slot>(max: usize, threads: usize) -> Vec<T> {
-    let root = max.isqrt();
+fn least_odd_divisors<T: Slot>(max: usize, max_prime: usize, threads: usize) -> Vec<T> {
+    let root = max.isqrt().min(max_prime);
     let mut composite = vec![false; root / 2 + 1];
     let mut primes = Vec::new();
     let mut p = 3;
@@ -169,9 +331,15 @@ pub fn merge(left: &[Factor], right: &[Factor]) -> Vec<Factor> {
     merged
 }
 
+pub enum Divisor {
+    One,
+    Word(u64),
+    Big(Integer),
+}
+
 // Remove the intersection of the two factorizations and construct its value
 // as a balanced product. Prime powers normally fit in a word at lower levels.
-pub fn cancel(left: &mut Vec<Factor>, right: &mut Vec<Factor>) -> Integer {
+pub fn cancel(left: &mut Vec<Factor>, right: &mut Vec<Factor>, keep_lists: bool) -> Divisor {
     let (mut i, mut j) = (0, 0);
     let mut parts = Vec::new();
     let mut word = 1u64;
@@ -181,8 +349,10 @@ pub fn cancel(left: &mut Vec<Factor>, right: &mut Vec<Factor>) -> Integer {
             std::cmp::Ordering::Greater => j += 1,
             std::cmp::Ordering::Equal => {
                 let exponent = l.exponent().min(r.exponent());
-                l.0 -= exponent as u64;
-                r.0 -= exponent as u64;
+                if keep_lists {
+                    l.0 -= exponent as u64;
+                    r.0 -= exponent as u64;
+                }
                 let prime = l.prime() as u64;
                 if let Some(power) = u32::try_from(exponent)
                     .ok()
@@ -202,13 +372,21 @@ pub fn cancel(left: &mut Vec<Factor>, right: &mut Vec<Factor>) -> Integer {
             }
         }
     }
-    left.retain(|factor| factor.exponent() != 0);
-    right.retain(|factor| factor.exponent() != 0);
+    if keep_lists {
+        left.retain(|factor| factor.exponent() != 0);
+        right.retain(|factor| factor.exponent() != 0);
+    }
     if parts.is_empty() {
-        Integer::from(word)
+        if word == 1 {
+            Divisor::One
+        } else {
+            Divisor::Word(word)
+        }
     } else {
-        parts.push(Integer::from(word));
-        product(&mut parts)
+        if word != 1 {
+            parts.push(Integer::from(word));
+        }
+        Divisor::Big(product(&mut parts))
     }
 }
 
@@ -217,11 +395,11 @@ fn pow_integer(base: u64, mut exponent: usize) -> Integer {
     let mut power = Integer::from(base);
     while exponent != 0 {
         if exponent & 1 == 1 {
-            result *= &power;
+            result = crate::flint::multiply_with_workers(&result, &power, 1);
         }
         exponent >>= 1;
         if exponent != 0 {
-            power = Integer::from(&power * &power);
+            power = crate::flint::multiply_with_workers(&power, &power, 1);
         }
     }
     result
@@ -232,14 +410,9 @@ fn product(parts: &mut [Integer]) -> Integer {
         return std::mem::take(&mut parts[0]);
     }
     let (left, right) = parts.split_at_mut(parts.len() / 2);
-    product(left) * product(right)
-}
-
-pub fn add_q_constant(factors: &mut Vec<Factor>, terms: usize) {
-    // Odd part of (640320^3 / 24)^terms.
-    for (prime, exponent) in [(3, 2), (5, 3), (23, 3), (29, 3)] {
-        factors.push(Factor::new(prime, exponent * terms));
-    }
+    let l = product(left);
+    let r = product(right);
+    crate::flint::multiply_with_workers(&l, &r, 1)
 }
 
 #[cfg(test)]
@@ -256,7 +429,10 @@ mod tests {
                 let mut factors = Vec::new();
                 sieve.factor(n, 1, usize::MAX, &mut factors);
                 assert_eq!(factors[0].prime(), least, "n = {n}, threads = {threads}");
-                let product: usize = factors.iter().map(|f| f.prime()).product();
+                let product: usize = factors
+                    .iter()
+                    .map(|f| f.prime().pow(f.exponent() as u32))
+                    .product();
                 assert_eq!(product, n);
             }
         }

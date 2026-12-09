@@ -7,10 +7,40 @@
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
     use super::Merge;
+
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    const MAX_IN_FLIGHT: usize = 32;
+
+    pub struct Slot;
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    pub fn claim(force: bool) -> Option<Slot> {
+        if !ready() {
+            return None;
+        }
+        if force {
+            IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+            return Some(Slot);
+        }
+        let mut cur = IN_FLIGHT.load(Ordering::Relaxed);
+        while cur < MAX_IN_FLIGHT {
+            match IN_FLIGHT.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(Slot),
+                Err(next) => cur = next,
+            }
+        }
+        None
+    }
 
     #[repr(C)]
     struct Operand {
@@ -27,8 +57,31 @@ mod imp {
         }
     }
 
+    #[repr(C)]
+    pub struct BatchMergeItem {
+        t1: Operand,
+        q2: Operand,
+        p1: Operand,
+        t2: Operand,
+        p2: Operand,
+        q1: Operand,
+        shift: u64,
+        subtract: i32,
+        t: *mut u64,
+        p: *mut u64,
+        q: *mut u64,
+        t_len: usize,
+        p_len: usize,
+        q_len: usize,
+    }
+
     unsafe extern "C" {
-        fn pigpu_init(source: *const u8, len: usize) -> i32;
+        fn pigpu_init(
+            source: *const u8,
+            len: usize,
+            metallib: *const u8,
+            metallib_len: usize,
+        ) -> i32;
         fn pigpu_mul(out: *mut u64, a: *const u64, an: usize, b: *const u64, bn: usize) -> i32;
         fn pigpu_merge(
             t1: *const Operand,
@@ -46,16 +99,31 @@ mod imp {
             q: *mut u64,
             q_len: usize,
         ) -> i32;
+        fn pigpu_merge_batch(items: *const BatchMergeItem, statuses: *mut i32, count: usize)
+            -> i32;
+        fn pigpu_smooth_len(coeffs: u64) -> u64;
         fn pigpu_reserve(limbs: u64);
-        fn pigpu_prepare(b: *const u64, bn: usize, log_n: i32) -> *mut std::ffi::c_void;
+        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+        fn pigpu_prepare(b: *const u64, bn: usize, len: u64) -> *mut std::ffi::c_void;
         fn pigpu_release(prepared: *mut std::ffi::c_void);
+        #[cfg(test)]
         fn pigpu_mul_prepared(
             out: *mut u64,
             a: *const u64,
             an: usize,
             prepared: *mut std::ffi::c_void,
             bn: usize,
-            log_n: i32,
+            len: u64,
+        ) -> i32;
+        fn pigpu_mul_prepared_cyclic_batch(
+            outs: *const *mut u64,
+            as_: *const *const u64,
+            ans: *const usize,
+            skip_limbs: *const usize,
+            keep_limbs: *const usize,
+            count: usize,
+            prepared: *mut std::ffi::c_void,
+            len: u64,
         ) -> i32;
     }
 
@@ -63,8 +131,9 @@ mod imp {
     /// other operands of up to the length it was prepared for.
     pub struct Prepared {
         handle: *mut std::ffi::c_void,
+        #[cfg(test)]
         len: usize,
-        log_n: i32,
+        transform_len: u64,
     }
 
     // The handle is a Metal buffer, which any thread may read.
@@ -78,23 +147,79 @@ mod imp {
     }
 
     /// Transforms b for products with operands of up to `other_len` limbs.
+    #[cfg(test)]
     pub fn prepare(b: &[u64], other_len: usize) -> Option<Prepared> {
         if !ready() || b.is_empty() {
             return None;
         }
         // The transform covers the 2 (a + b) - 1 coefficients of a product.
-        let coefficients = 2 * (other_len + b.len()) - 1;
-        let log_n = coefficients.next_power_of_two().trailing_zeros().max(12) as i32;
-        let handle = unsafe { pigpu_prepare(b.as_ptr(), b.len(), log_n) };
+        let coefficients = (2 * (other_len + b.len()) - 1) as u64;
+        let transform_len = unsafe { pigpu_smooth_len(coefficients) };
+        if transform_len == 0 {
+            return None;
+        }
+        let handle = unsafe { pigpu_prepare(b.as_ptr(), b.len(), transform_len) };
         (!handle.is_null()).then_some(Prepared {
             handle,
             len: b.len(),
-            log_n,
+            transform_len,
         })
+    }
+
+    /// Transforms b for cyclic products with operands of up to `max_a_limbs` limbs.
+    pub fn prepare_cyclic(b: &[u64], max_a_limbs: usize) -> Option<Prepared> {
+        if !ready() || b.is_empty() || max_a_limbs == 0 {
+            return None;
+        }
+        let words = (2 * max_a_limbs.max(b.len())) as u64;
+        let transform_len = unsafe { pigpu_smooth_len(words) };
+        if transform_len == 0 {
+            return None;
+        }
+        let handle = unsafe { pigpu_prepare(b.as_ptr(), b.len(), transform_len) };
+        (!handle.is_null()).then_some(Prepared {
+            handle,
+            #[cfg(test)]
+            len: b.len(),
+            transform_len,
+        })
+    }
+
+    /// Runs a batch of cyclic products against a prepared operand, writing
+    /// limbs `[skip[i] .. skip[i] + keep[i])` of each cyclic product into `outs[i]`.
+    pub fn multiply_prepared_cyclic_batch(
+        outs: &[*mut u64],
+        as_: &[*const u64],
+        ans: &[usize],
+        skip_limbs: &[usize],
+        keep_limbs: &[usize],
+        b: &Prepared,
+    ) -> bool {
+        debug_assert_eq!(outs.len(), as_.len());
+        debug_assert_eq!(outs.len(), ans.len());
+        debug_assert_eq!(outs.len(), skip_limbs.len());
+        debug_assert_eq!(outs.len(), keep_limbs.len());
+        if outs.is_empty() {
+            return true;
+        }
+        ready()
+            && unsafe {
+                pigpu_mul_prepared_cyclic_batch(
+                    outs.as_ptr(),
+                    as_.as_ptr(),
+                    ans.as_ptr(),
+                    skip_limbs.as_ptr(),
+                    keep_limbs.as_ptr(),
+                    outs.len(),
+                    b.handle,
+                    b.transform_len,
+                ) == 0
+            }
     }
 
     /// Writes a times the prepared operand into out (a.len() + its length
     /// limbs). Returns false when the GPU cannot take this product.
+    #[cfg(test)]
     pub fn multiply_prepared(out: &mut [u64], a: &[u64], b: &Prepared) -> bool {
         assert_eq!(out.len(), a.len() + b.len);
         ready()
@@ -105,25 +230,31 @@ mod imp {
                     a.len(),
                     b.handle,
                     b.len,
-                    b.log_n,
+                    b.transform_len,
                 ) == 0
             }
     }
 
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
     const SOURCE: &str = include_str!("gpu/ntt.metal");
+    #[cfg(has_metallib)]
+    const METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ntt.metallib"));
+    #[cfg(not(has_metallib))]
+    const METALLIB: &[u8] = &[];
     static INIT: OnceLock<bool> = OnceLock::new();
     static READY: AtomicBool = AtomicBool::new(false);
     static STARTED: AtomicBool = AtomicBool::new(false);
 
-    /// Sets up the GPU on a background thread, then prepares buffers for
-    /// products of up to `limbs` limbs in all.
+    /// Initializes the GPU synchronously while cores are idle (avoiding
+    /// driver setup starvation), then pre-maps top transform buffers in the background.
     pub fn start(limbs: usize) {
         STARTED.store(true, Ordering::Release);
-        std::thread::spawn(move || {
-            if init() {
+        if init() {
+            std::thread::spawn(move || {
+                unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
                 reserve(limbs);
-            }
-        });
+            });
+        }
     }
 
     /// Blocks until setup begun by `start` finishes and returns whether the
@@ -137,7 +268,14 @@ mod imp {
     pub fn init() -> bool {
         *INIT.get_or_init(|| {
             let ok = std::env::var_os("PI_CALC_NO_GPU").is_none()
-                && unsafe { pigpu_init(SOURCE.as_ptr(), SOURCE.len()) } == 0;
+                && unsafe {
+                    pigpu_init(
+                        SOURCE.as_ptr(),
+                        SOURCE.len(),
+                        METALLIB.as_ptr(),
+                        METALLIB.len(),
+                    )
+                } == 0;
             READY.store(ok, Ordering::Release);
             ok
         })
@@ -153,6 +291,11 @@ mod imp {
     /// Whether init has finished successfully, without waiting for it.
     pub fn ready() -> bool {
         READY.load(Ordering::Acquire)
+    }
+
+    /// Whether GPU setup was started (and not disabled via `PI_CALC_NO_GPU`).
+    pub fn started() -> bool {
+        STARTED.load(Ordering::Acquire) && std::env::var_os("PI_CALC_NO_GPU").is_none()
     }
 
     /// Writes a * b into out (a.len() + b.len() limbs). Passing the same
@@ -189,11 +332,53 @@ mod imp {
                 ) == 0
             }
     }
+
+    pub fn merge_batch(items: &[super::MergeBatchItem<'_>]) -> Vec<bool> {
+        if !ready() || items.is_empty() {
+            return vec![false; items.len()];
+        }
+        let c_items: Vec<BatchMergeItem> = items
+            .iter()
+            .map(|&(ref m, t, t_len, p, p_len, q, q_len)| BatchMergeItem {
+                t1: Operand::from(m.t1),
+                q2: Operand::from(m.q2),
+                p1: Operand::from(m.p1),
+                t2: Operand::from(m.t2),
+                p2: Operand::from(m.p2),
+                q1: Operand::from(m.q1),
+                shift: m.shift,
+                subtract: i32::from(m.subtract),
+                t,
+                p,
+                q,
+                t_len,
+                p_len,
+                q_len,
+            })
+            .collect();
+        let mut statuses = vec![-1i32; items.len()];
+        let rc =
+            unsafe { pigpu_merge_batch(c_items.as_ptr(), statuses.as_mut_ptr(), c_items.len()) };
+        if rc != 0 {
+            return vec![false; items.len()];
+        }
+        statuses.into_iter().map(|s| s == 0).collect()
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    pub struct Slot;
+
+    pub fn claim(_force: bool) -> Option<Slot> {
+        None
+    }
+
     pub fn ready() -> bool {
+        false
+    }
+
+    pub fn started() -> bool {
         false
     }
 
@@ -211,16 +396,29 @@ mod imp {
         false
     }
 
+    pub fn merge_batch(items: &[super::MergeBatchItem<'_>]) -> Vec<bool> {
+        vec![false; items.len()]
+    }
+
     pub enum Prepared {}
 
-    pub fn prepare(_b: &[u64], _other_len: usize) -> Option<Prepared> {
+    pub fn prepare_cyclic(_b: &[u64], _max_a_limbs: usize) -> Option<Prepared> {
         None
     }
 
-    pub fn multiply_prepared(_out: &mut [u64], _a: &[u64], b: &Prepared) -> bool {
+    pub fn multiply_prepared_cyclic_batch(
+        _outs: &[*mut u64],
+        _as_: &[*const u64],
+        _ans: &[usize],
+        _skip_limbs: &[usize],
+        _keep_limbs: &[usize],
+        b: &Prepared,
+    ) -> bool {
         match *b {}
     }
 }
+
+pub type MergeBatchItem<'a> = (Merge<'a>, *mut u64, usize, *mut u64, usize, *mut u64, usize);
 
 /// The magnitudes of one binary-splitting merge: t = (t1 << shift) q2 + p1 t2,
 /// or the difference when `subtract` is set, which must not be negative;
@@ -239,9 +437,12 @@ pub struct Merge<'a> {
     pub subtract: bool,
 }
 
+pub use imp::{
+    claim, merge, merge_batch, multiply, multiply_prepared_cyclic_batch, prepare_cyclic, ready,
+    start, started, wait, Prepared,
+};
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use imp::init;
-pub use imp::{merge, multiply, multiply_prepared, prepare, ready, start, wait, Prepared};
+pub(crate) use imp::{init, multiply_prepared, prepare};
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
@@ -295,6 +496,19 @@ mod tests {
             let b = random(limbs / 3 + 1, 2 * i as u64 + 2);
             check(&a, &b);
             check(&a, &a);
+        }
+        // Products past a power of two that split into a cyclic product and
+        // a low one, balanced and not; the long operand of the second is
+        // longer than the cyclic length.
+        for (i, &(an, bn)) in [
+            (20_000usize, 20_000usize),
+            (33_000, 1_000),
+            (150_000, 140_000),
+        ]
+        .iter()
+        .enumerate()
+        {
+            check(&random(an, 40 + i as u64), &random(bn, 50 + i as u64));
         }
     }
 

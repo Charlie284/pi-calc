@@ -60,72 +60,93 @@ cost more CPU time than the smaller operands save.
 
 Ranges of up to eight terms are not split. They accumulate one term at a time,
 \(P' = P\,p(k)\), \(Q' = Q\,q(k)\) and \(T' = T\,q(k) \pm P'(Ak+B)\),
-using in-place products by single words, which avoids the allocations of a
-merge tree at the leaves.
+using single-word products on fixed limb arrays, which avoids the allocations
+of a merge tree at the leaves. \(T\) keeps the sign of its first term, because
+\(q(k)/p(k)\) exceeds \(10^{14}\), so each step only adds to or subtracts from its
+magnitude.
 
 For parallelism the series is cut into about sixteen chunks per thread, with
 cut points chosen so chunks carry about the same number of bits rather than
 the same number of terms. The chunks are the leaves of a binary merge tree.
-One thread per core takes chunks in order, and whichever thread finishes
+Two threads per core take chunks in order, and whichever thread finishes
 the second half of a tree node merges it. A thread slowed by an efficiency
 core or other load takes fewer chunks rather than holding up every merge above
-a fixed share of the work. More threads than cores would add no balance and
-would starve the work that starts alongside the series, such as GPU setup.
+a fixed share of the work. At any moment a fair share of the threads wait on
+GPU products, so with one thread per core several cores would sit idle; GPU
+setup runs at a raised priority so the extra threads do not delay it. Ranges
+too short for the GPU multiply with FLINT, whose basecase and Karatsuba
+products run up to twice as fast as GMP's on Apple cores at these sizes.
+
+Merges below the GPU threshold whose \(Q\) operands both have at least 512
+limbs share transforms on the CPU the same way the GPU merge below does: six
+forward and three inverse transforms instead of eight and four
+(`src/cpu_merge.c`). The transforms, coefficient splitting and CRT constants
+are those of FLINT's four-prime small-prime FFT, reached through its
+`fft_small.h` header; the pointwise products and the CRT recombination are
+the program's own. A signed \(T\) is recombined into separate positive and
+negative sums that are subtracted at the end. On one M4 Max core such a merge
+runs 1.1 to 1.3 times as fast as four separate FLINT products from about 500
+limbs up; below that, Toom products win.
 
 ## GPU multiplication
 
-On macOS, products whose operands total at least 6144 limbs run on the GPU
-through Metal (`src/gpu`). Operands are cut into 32-bit coefficients and multiplied by
-number-theoretic transforms modulo the primes \(7\cdot2^{26}+1\),
-\(27\cdot2^{26}+1\) and \(15\cdot2^{27}+1\), each below \(2^{31}\).
-A cyclic convolution of \(L \le 2^{26}\) coefficients is exact after
-Chinese remaindering because every coefficient is below
-\(L\,2^{64} < p_0p_1p_2 \approx 2^{90.5}\).
+On macOS, single products whose operands total at least 6,144 limbs and
+batched binary-splitting merges from 600 limbs up run on the GPU through
+Metal (`src/gpu`). Operands are cut into 32-bit coefficients and multiplied
+by mixed-radix number-theoretic transforms modulo the primes
+\(45\cdot2^{24}+1 = 754{,}974{,}721\), \(105\cdot2^{23}+1 = 880{,}803{,}841\),
+and \(15\cdot2^{27}+1 = 2{,}013{,}265{,}921\). All three share a primitive root
+of order \(15\cdot2^{23}\), supporting smooth transform lengths \(M\cdot2^k\)
+(\(M \in \{1,3,5,15\}\)) up to \(15\cdot2^{22} = 62{,}914{,}560\) coefficients.
+A convolution of \(L \le 15\cdot2^{22}\) coefficients is exact after Chinese
+remaindering because every coefficient is below
+\(L\,2^{64} < p_0p_1p_2 \approx 2^{90.1}\).
 
-A transform of \(2^n\) points runs as strided passes over the top
-\(n-12\) bits and one contiguous 4096-point pass. Each thread keeps sixteen
-points in registers and applies four radix-2 stages between threadgroup-memory
-exchanges; the register networks are written out in full because the Metal
-compiler spills looped versions to memory. The forward transform is
-decimation in frequency into bit-reversed order and the inverse is decimation
-in time back to natural order, so no permutation pass is needed. The second
-operand's last forward pass, the pointwise product and the first inverse pass
-are fused into one kernel. Recombination writes 32-bit words in blocks; each
-block's carry behaviour is a map from carry-in to carry-out, and a parallel
-prefix composition of those maps resolves carries even across long runs of
-all-ones or all-zero words.
+A transform of \(M\cdot2^k\) points runs as strided radix-\(2^r\), radix-3,
+and radix-5 (Winograd) passes over the outer factors followed by one contiguous
+4096-point radix-2 pass. Each contiguous thread keeps sixteen points in
+registers and applies four radix-2 stages between threadgroup-memory exchanges,
+with lazy \([0,2p)\) Harvey butterflies for the two primes below \(2^{30}\).
+The forward transform is decimation in frequency into bit-reversed order and
+the inverse is decimation in time back to natural order, so no permutation pass
+is needed. The second operand's last forward pass, the pointwise product, and
+the first inverse pass are fused into one kernel. Recombination writes 32-bit
+words in blocks; each block's carry behaviour is a map from carry-in to
+carry-out, and a parallel prefix composition of those maps resolves carries
+even across long runs of all-ones or all-zero words.
 
 A series merge runs its products as one GPU pass that shares transforms.
 \(Q_2\)'s transform serves both \(T_1Q_2\) and \(Q_1Q_2\), and \(P_1\)'s
 serves both \(P_1T_2\) and \(P_1P_2\). The two products of \(T\) are added
 or subtracted pointwise before a single inverse transform, with \(T_1\)
-shifted by \(Q_2\)'s power of two as it is copied in. A merge then takes
-six forward and three inverse transforms instead of eight and four; \(P\)
-or \(Q\) takes its own transforms when its product needs a different
-length from \(T\)'s. The sum stays exact because each product's coefficients
-are below \(L\,2^{63}\). When the two terms of \(T\) have opposite signs, which happens whenever the
-left range has an odd number of terms, coefficients may be negative:
-a residue above \(p_0p_1p_2/2\) stands for a negative value, and carries
-between blocks then range from \(-1\) to \(3\). The left term dominates, so
-the difference is never negative in practice; if it were, the GPU would
-report a borrow out of the top word and the merge would rerun on the CPU.
+shifted by \(Q_2\)'s power of two on the fly as the kernel loads it. A merge
+then takes six forward and three inverse transforms instead of eight and four.
+Small and medium merges within a chunk are grouped by smooth transform length
+and dispatched together across the grid's `z` dimension (`FLAG_BATCH`), so an
+entire level of merges executes in a handful of Metal dispatches. When the two
+terms of \(T\) have opposite signs, coefficients may be negative: a residue
+above \(p_0p_1p_2/2\) stands for a negative value, and carries between blocks
+then range from \(-1\) to \(3\). If the difference were ever negative, the GPU
+would report a borrow out of the top word and the merge would rerun on the CPU.
 
 Decimal conversion multiplies every fraction at one tree level by the same
-power of ten, so each power's forward transform is computed once, while
-the series runs, and kept on the GPU for those products.
+power of five (keeping factors of two as limb shifts), so each power's forward
+transform is computed once while the series runs, and all products at a level
+run in double-buffered `z`-batched cyclic transforms on the GPU.
 
-GPU buffers are pooled by size class. A command buffer that first touches a
-freshly allocated buffer waits while the system maps its pages, which can
-take tens of milliseconds for the largest transforms, so the transform buffers
-for the largest products are allocated and touched during the first few
-hundred milliseconds, while the GPU is otherwise idle. Large operands are
-copied in and out of GPU buffers on several cores.
+GPU buffers are pooled in buckets by size class, eight per octave, reusing warm
+buffers up to one octave larger so adjacent smooth sizes avoid reallocations.
+For the largest runs, transform buffers for the root merge are allocated and
+touched during startup so they are already mapped before the top merge arrives.
+Large inputs are zero-copy mapped directly from page-aligned mimalloc buffers,
+and large host copies run across multiple cores.
 
 Smaller products, and every product when the GPU is unavailable or the size
-exceeds \(2^{26}\) coefficients, use FLINT on the CPU. Metal and Foundation
-are loaded with `dlopen` when GPU setup starts rather than linked, since
-linking them adds about a millisecond to every launch, including the short
-runs that never use the GPU.
+exceeds \(15\cdot2^{22}\) coefficients, use FLINT on the CPU. Metal shaders
+are precompiled to a `.metallib` at build time when `xcrun` is available, and
+Metal and Foundation are loaded with `dlopen` when GPU setup starts rather than
+linked, avoiding launch overhead on short CPU-only runs. The device comes from
+`MTLCopyAllDevices`, skipping the display setup of `MTLCreateSystemDefaultDevice`.
 
 ## Precision and output
 
@@ -150,6 +171,11 @@ The root is within two units of exact before multiplication by
 \(426880Q/T < 0.032\). The final division uses a Newton reciprocal of
 \(T\) whose products run on the GPU, and returns a quotient within one unit
 of the exact floor; without the GPU, FLINT's division loses less than one unit.
+The numerator \(426880\,\text{root}\cdot Q\) is formed on the GPU alongside the
+reciprocal; on the CPU it took several times as long and slowed the
+reciprocal's own CPU work. Each Newton step forms its residual
+\(2^n - m\) in \(m\)'s storage, from the bits of \(m\) below \(2^n\),
+rather than building \(2^n\) and subtracting.
 Before division, Q and T are both truncated past three limbs beyond the
 output precision; that common rescaling changes the quotient by orders of
 magnitude less than one ulp. Together, these bounds keep the error below
@@ -160,13 +186,16 @@ chunk extraction cheaper, but the series-tail bound is not claimed at that
 padded scale.
 
 Decimal conversion uses a binary tree whose top levels run in parallel. The
-output is divided into fixed-width chunks of at most 12,288 digits and the
-powers \(10^k,10^{2k},10^{4k},\ldots\) are computed once, overlapping the
-series. At each tree level, multiplication by the appropriate power separates
+output is divided into fixed-width chunks of 2,048 digits (4,096 above two
+million digits) and the powers \(5^k, 5^{2k}, 5^{4k}, \ldots\) are computed
+once, overlapping the series (the matching powers of two are exact limb shifts).
+At each tree level, multiplication by the appropriate power of five separates
 the lower half of the remaining digits without division; the upper and lower
-halves then convert independently. FLINT's radix
-conversion formats the extracted integers, and chunks are zero-padded to their
-fixed widths.
+halves then convert independently. Each leaf recursively splits power-of-two
+chunks down to 256 digits on stack arrays using precomputed small powers of
+five, then multiplies by \(10^{19}\) one word at a time: each product carries
+the next 19 digits out of its top word, and the low words that can no longer
+reach the remaining digits are dropped as they go.
 
 The first pass uses 32 decimal digits' worth of extra binary precision
 and checks 16 extra decimal digits before truncating. A suffix of all
@@ -193,8 +222,7 @@ The implementation uses [GMP](https://gmplib.org/) through the
 [`rug`](https://docs.rs/rug/) crate for the series representation and small arithmetic.
 Large multiplications run on the GPU where available and otherwise call FLINT's small-prime
 FFT directly on GMP limbs; the square root and the final division use Newton iterations
-built on those products (FLINT's division without the GPU), and decimal strings of each chunk use FLINT's radix
-conversion. FLINT worker threads are sized from the available parallelism, with each
+built on those products (FLINT's division without the GPU). FLINT worker threads are sized from the available parallelism, with each
 concurrent task given a bounded worker share. GMP, FLINT, and Rust allocations use mimalloc,
 which keeps freed memory for a second before returning it to the system, so large
 temporaries are not faulted in again; FLINT thread-local FFT caches are cleaned up before

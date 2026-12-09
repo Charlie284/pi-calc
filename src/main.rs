@@ -97,11 +97,13 @@ fn main() -> io::Result<()> {
     // GPU setup, mostly loading the driver, overlaps the start of the series;
     // products issued before it finishes run on the CPU. Below several million
     // digits the run is too short for the GPU to pay for its setup.
-    if digits >= 8_000_000 {
-        // The final division's product is the largest, with about twice the
-        // digits' bits.
-        let largest = (digits as f64 * std::f64::consts::LOG2_10 / 32.0) as usize;
-        gpu::start(largest);
+    if digits >= 4_000_000 {
+        // Estimate the root merge's T limb count including uncanceled factors above CANCEL_TERMS.
+        let terms = digits as f64 / 14.181;
+        let uncanceled_bits = 3.0 * (terms / 2048.0).max(1.0).log2() + 58.0;
+        let root_limbs = (terms * uncanceled_bits / 64.0) as usize;
+        let div_limbs = (digits as f64 * std::f64::consts::LOG2_10 / 32.0) as usize;
+        gpu::start(root_limbs.max(div_limbs));
     }
     let mut guard = 16usize;
     let (whole, text, elapsed, limit) = loop {
